@@ -201,3 +201,4 @@ def fetch_and_save_youtube_thumbnail(
     video_id = info["video_id"]
     thumbs = info.get("thumbnails") or []
     return download_youtube_thumbnail(video_id, output_path, extra_urls=thumbs, timeout=timeout)
+

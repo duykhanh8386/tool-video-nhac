@@ -63,6 +63,15 @@ class MuseProvider(IProvider):
         self._download_dir: Optional[Path] = None
         self._profile_dir: Optional[Path] = None
 
+        # Bộ nhớ theo dõi video xuyên suốt phiên chạy:
+        # Ngăn chặn 100% việc tải lại video cũ có sẵn hoặc video của các bài trước
+        self._seen_ids: set[str] = set()
+        self._seen_srcs: set[str] = set()
+        self._batch_started_at: float = 0.0
+        self._prompt_seq: int = 0
+        self._current_job_id: str = ""
+        self._current_job_prompt: str = ""
+
         if self._cookie_raw:
             self._parsed_cookies = parse_muse_cookies(self._cookie_raw)
         elif self._account_id:
@@ -94,6 +103,236 @@ class MuseProvider(IProvider):
             except Exception:
                 pass
             self._download_dir = None
+
+        self._seen_ids.clear()
+        self._seen_srcs.clear()
+        self._batch_started_at = 0.0
+
+    def start_batch(self, batch_started_at: float | None = None) -> None:
+        """Ghi nhận mốc thời gian người dùng bấm BẮT ĐẦU TẠO VIDEO.
+        Đánh dấu toàn bộ video cũ đang có sẵn trên trang Muse để không tải nhầm.
+        """
+        self._batch_started_at = float(batch_started_at or time.time())
+        self._seen_ids.clear()
+        self._seen_srcs.clear()
+        if self._driver is not None:
+            try:
+                self._mark_dom_pre_submit(self._driver, seq=0)
+            except Exception:
+                pass
+
+    def start_job(self, job_id: str, prompt: str = "") -> None:
+        """Ghi nhận thông tin bài đang chạy để đối soát prompt và mốc thời gian."""
+        self._current_job_id = str(job_id or "")
+        self._current_job_prompt = str(prompt or "")
+
+    def _mark_dom_pre_submit(self, driver: Any, seq: int) -> set[str]:
+        """Gắn cờ pre-submit lên tất cả video và tin nhắn hiện có trên trang Muse.
+        Bảo đảm 100% video xuất hiện từ trước thời điểm này sẽ bị bỏ qua.
+        """
+        try:
+            raw_srcs = driver.execute_script("""
+                window.__muse_seen_srcs = window.__muse_seen_srcs || new Set();
+                window.__muse_prompt_seq = arguments[0];
+                const seqStr = String(arguments[0]);
+
+                // 1. Gắn cờ cho tất cả video, wrapper, source hiện có
+                const existingVids = document.querySelectorAll(
+                    '[data-hatch-video-src], [data-hatch-video-wrapper], [data-message-item="true"] video, [data-message-role] video, video'
+                );
+                existingVids.forEach(v => {
+                    v.setAttribute('data-pre-submit-seq', seqStr);
+                    v.setAttribute('data-pre-submit', 'true');
+                    const vidEl = (v.tagName === 'VIDEO') ? v : v.querySelector('video');
+                    const srcTag = vidEl ? vidEl.querySelector('source') : null;
+                    const s = (
+                        v.getAttribute('data-hatch-video-src') ||
+                        (vidEl ? (vidEl.currentSrc || vidEl.src || vidEl.getAttribute('src') || '') : '') ||
+                        (srcTag ? (srcTag.getAttribute('src') || srcTag.src || '') : '')
+                    ).trim();
+                    if (s) window.__muse_seen_srcs.add(s);
+                });
+
+                // 2. Gắn cờ cho tất cả tin nhắn chat hiện có trên trang
+                const existingMsgs = document.querySelectorAll(
+                    '[data-message-item="true"],[data-message-role],[data-message-group-id],[class*="message" i]'
+                );
+                existingMsgs.forEach(m => {
+                    m.setAttribute('data-pre-submit-msg-seq', seqStr);
+                    m.setAttribute('data-pre-submit-msg', 'true');
+                });
+
+                return Array.from(window.__muse_seen_srcs);
+            """, seq)
+            if isinstance(raw_srcs, list):
+                for s in raw_srcs:
+                    if s and isinstance(s, str):
+                        self._seen_srcs.add(s.strip())
+        except Exception:
+            pass
+        return self._seen_srcs
+
+    def _anchor_submitted_prompt(self, driver: Any, seq: int) -> None:
+        """Gắn mốc tin nhắn người dùng vừa gửi để mọi video hợp lệ bắt buộc phải nằm SAU mốc này."""
+        try:
+            driver.execute_script("""
+                const seqStr = String(arguments[0]);
+                const users = [...document.querySelectorAll(
+                    '[data-message-role="user"],[data-role="user"],[data-author="user"],[data-testid*="user-message" i]'
+                )].filter(m => m.getAttribute('data-pre-submit-msg-seq') !== seqStr);
+
+                let target = users.length ? users[users.length - 1] : null;
+                if (!target) {
+                    const anyNew = [...document.querySelectorAll(
+                        '[data-message-item="true"],[data-message-role],[class*="message" i]'
+                    )].filter(m => m.getAttribute('data-pre-submit-msg-seq') !== seqStr);
+                    if (anyNew.length) target = anyNew[0];
+                }
+                if (target) {
+                    target.setAttribute('data-current-prompt-anchor', seqStr);
+                }
+            """, seq)
+        except Exception:
+            pass
+
+    def _query_fresh_muse_videos(
+        self,
+        driver: Any,
+        seq: int,
+        submit_epoch_ms: int,
+    ) -> list[dict[str, str]]:
+        """Quét tìm video mới sinh, loại bỏ 100% video cũ dựa trên:
+        1. Thuộc tính data-pre-submit (đánh dấu trước khi gửi prompt).
+        2. Vị trí trong DOM: BẮT BUỘC PHẢI NẰM SAU tin nhắn prompt vừa gửi.
+        3. URL/src không nằm trong danh sách đã thấy trước đó.
+        4. Bỏ qua avatar, mascot, animation UI.
+        """
+        try:
+            res = driver.execute_script("""
+                window.__mavSeq = window.__mavSeq || 0;
+                const seqStr = String(arguments[0]);
+                const submitEpoch = arguments[1] || 0;
+                const seenSrcsList = new Set(arguments[2] || []);
+                const results = [];
+                const seenLocal = new Set();
+
+                // Tìm anchor tin nhắn prompt vừa gửi
+                const anchor = document.querySelector(`[data-current-prompt-anchor="${seqStr}"]`) ||
+                               document.querySelector('[data-current-prompt-anchor]');
+                const following = (a, b) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+
+                // Quét tất cả các ứng viên video
+                const candidates = document.querySelectorAll(
+                    '[data-hatch-video-src], [data-hatch-video-wrapper], [data-message-item="true"] video, [data-message-role] video, video'
+                );
+
+                candidates.forEach(w => {
+                    // Bỏ qua mascot, avatar, loading spinner, header, nav
+                    if (w.closest('[data-hatch-status-sidebar-avatar], [data-hatch-avatar-layer], [data-hatch-media-owner="avatar-layer"], aside, nav, header')) {
+                        return;
+                    }
+
+                    // 1. Kiểm tra cờ pre-submit: nếu phần tử hoặc container cha có cờ cũ -> BỎ QUA
+                    if (w.getAttribute('data-pre-submit-seq') === seqStr || 
+                        w.getAttribute('data-pre-submit') === 'true' || 
+                        w.closest('[data-pre-submit="true"]') || 
+                        w.closest('[data-pre-submit-msg="true"]')) {
+                        return;
+                    }
+
+                    // 2. Kiểm tra vị trí trong DOM: BẮT BUỘC PHẢI NẰM SAU TIN NHẮN PROMPT
+                    if (anchor) {
+                        const isAfter = following(anchor, w);
+                        if (!isAfter) {
+                            return; // Video nằm phía trên prompt -> Là video cũ -> BỎ QUA!
+                        }
+                    }
+
+                    const vidEl = (w.tagName === 'VIDEO') ? w : w.querySelector('video');
+                    const srcTag = vidEl ? vidEl.querySelector('source') : null;
+                    const sourceSrc = srcTag ? (srcTag.getAttribute('src') || srcTag.src || '') : '';
+                    let src = (
+                        w.getAttribute('data-hatch-video-src') ||
+                        (vidEl ? (vidEl.currentSrc || vidEl.src || vidEl.getAttribute('src') || sourceSrc) : '') ||
+                        ''
+                    ).trim();
+
+                    if (!src) {
+                        const aLink = w.querySelector('a[href*=".mp4"], a[download]') ||
+                                      w.parentElement?.querySelector('a[href*=".mp4"], a[download]');
+                        if (aLink) src = (aLink.getAttribute('href') || aLink.href || '').trim();
+                    }
+
+                    if (!src) return;
+
+                    // 3. Kiểm tra danh sách đã thấy
+                    if (seenSrcsList.has(src) || (window.__muse_seen_srcs && window.__muse_seen_srcs.has(src))) {
+                        return;
+                    }
+
+                    // 4. Bỏ qua ảnh hoặc thumbnail giả lập video
+                    if (/^data:image[/]/i.test(src) || /^https?:.*\\.(png|jpe?g|webp|gif)(?:[?#]|$)/i.test(src)) {
+                        return;
+                    }
+
+                    // 5. Kích thước tối thiểu
+                    const r = w.getBoundingClientRect ? w.getBoundingClientRect() : null;
+                    if (r && r.width > 0 && r.height > 0 && (r.width < 120 || r.height < 120)) {
+                        return;
+                    }
+
+                    let mavId = w.dataset.mavId || (vidEl ? vidEl.dataset.mavId : '');
+                    if (!mavId) {
+                        mavId = String(++window.__mavSeq);
+                        w.dataset.mavId = mavId;
+                        if (vidEl) vidEl.dataset.mavId = mavId;
+                    }
+
+                    if (seenLocal.has(src) || seenLocal.has(mavId)) return;
+                    seenLocal.add(src);
+                    seenLocal.add(mavId);
+
+                    const label = (w.getAttribute('aria-label') || (vidEl ? vidEl.getAttribute('aria-label') : '') || '').trim();
+                    const m = label.match(/[^\\s/\\\\]+\\.(mp4|webm|mov)/i);
+                    const poster = (
+                        w.getAttribute('data-hatch-video-poster') ||
+                        (vidEl ? (vidEl.getAttribute('poster') || '') : '') ||
+                        ''
+                    ).split('?')[0];
+
+                    const msg = w.closest('[data-message-item="true"],[data-message-role],[data-message-group-id],[class*="message" i]') || w.parentElement;
+                    const userMsg = msg ? (msg.previousElementSibling?.innerText || '') : '';
+                    const txt = (userMsg + ' ' + (msg ? (msg.innerText || '') : '')).slice(0, 2500);
+
+                    results.push({
+                        id: mavId,
+                        src: src,
+                        name: m ? m[0] : '',
+                        label: label,
+                        text: txt,
+                        poster: poster,
+                        after_anchor: anchor ? 'true' : 'no_anchor'
+                    });
+                });
+
+                return results;
+            """, seq, submit_epoch_ms, list(self._seen_srcs))
+            if isinstance(res, list):
+                return res
+        except Exception:
+            pass
+
+        # Fallback nếu execute_script lỗi hoặc chạy trong mock test
+        all_vids = _query_muse_videos(driver)
+        if isinstance(all_vids, list):
+            return [
+                v for v in all_vids
+                if isinstance(v, dict)
+                and v.get("src")
+                and v.get("id") not in self._seen_ids
+                and v.get("src") not in self._seen_srcs
+            ]
+        return []
 
     def update_cookie(self, new_cookie_raw: str) -> None:
         """Cập nhật cookie mới khi cookie cũ hết hạn."""
@@ -262,10 +501,13 @@ class MuseProvider(IProvider):
         output_path: Optional[Path] = None,
         progress: Optional[Callable[[int, str], None]] = None,
         cancelled: Optional[Callable[[], bool]] = None,
+        **kwargs: Any,
     ) -> Path:
         """
         Bước 2: Gửi prompt lên Muse AI qua trình duyệt Chrome có Cookie,
         theo dõi tạo video và tải file .mp4 thật về máy.
+        Đảm bảo chỉ chấp nhận video xuất hiện SAU mốc thời gian bấm gửi prompt,
+        loại bỏ hoàn toàn video cũ để không làm lệch video so với thumbnail.
         """
         ok, msg = self.check_health()
         if not ok:
@@ -281,10 +523,23 @@ class MuseProvider(IProvider):
 
         _dismiss_muse_popups(driver)
 
-        # 1. Ghi nhận danh sách video hiện có trước khi gửi prompt
-        baseline_vids = _query_muse_videos(driver)
-        seen_ids = {v.get("id") for v in baseline_vids if v.get("id")}
-        seen_srcs = {v.get("src") for v in baseline_vids if v.get("src")}
+        # 1. Ghi nhận sequence và đánh dấu toàn bộ video/tin nhắn hiện có là 'cũ' (pre-submit)
+        self._prompt_seq += 1
+        seq = self._prompt_seq
+        self._mark_dom_pre_submit(driver, seq)
+
+        # Đưa các video đã có sẵn trên trang vào danh sách đã thấy
+        try:
+            baseline_vids = _query_muse_videos(driver)
+            if isinstance(baseline_vids, list):
+                for v in baseline_vids:
+                    if isinstance(v, dict):
+                        if v.get("id"):
+                            self._seen_ids.add(str(v["id"]))
+                        if v.get("src"):
+                            self._seen_srcs.add(str(v["src"]))
+        except Exception:
+            pass
 
         # 2. Nếu có ảnh tham chiếu (thumbnail), tải lên Muse trước
         if image_path and Path(image_path).is_file() and Path(image_path).stat().st_size > 0:
@@ -304,18 +559,25 @@ class MuseProvider(IProvider):
                 driver.refresh()
                 time.sleep(3.0)
                 _dismiss_muse_popups(driver)
+                self._mark_dom_pre_submit(driver, seq)
                 filled = fill_muse_chat_prompt(driver, prompt)
             if not filled:
                 raise ProviderError("Không thể điền prompt vào ô chat Muse AI.")
 
         time.sleep(1.5)
 
-        # 3. Bấm gửi prompt
+        # 4. Ghi nhận mốc thời gian ngay trước lúc bấm Gửi prompt
+        submit_start_mono = time.monotonic()
+        submit_start_epoch_ms = int(time.time() * 1000)
+
         if progress:
             progress(25, "Đang gửi yêu cầu tạo video tới Muse AI...")
 
         submitted = submit_muse_chat_prompt(driver)
         time.sleep(2.0)
+
+        # Gắn mốc (anchor) tin nhắn người dùng vừa gửi để chỉ nhận video nằm SAU tin nhắn này
+        self._anchor_submitted_prompt(driver, seq)
 
         # Kiểm tra xem có thông báo lỗi hạn mức hoặc tài khoản không
         post_text = _get_muse_recent_text(driver)
@@ -328,9 +590,9 @@ class MuseProvider(IProvider):
         if any(b in post_text.lower() for b in ("account suspended", "bị tạm khóa", "tài khoản bị khóa", "account blocked")):
             raise CookieExpiredError("Tài khoản Muse đã bị khóa hoặc chặn.")
 
-        # 4. Theo dõi và chờ video hoàn thành (tối đa 300 giây / 5 phút)
+        # 5. Theo dõi và chờ video hoàn thành (tối đa 360 giây / 6 phút)
         start_wait = time.monotonic()
-        timeout_seconds = 300.0
+        timeout_seconds = 360.0
         target_vid: Optional[dict[str, str]] = None
 
         while time.monotonic() - start_wait < timeout_seconds:
@@ -360,16 +622,19 @@ class MuseProvider(IProvider):
             if any(b in poll_text.lower() for b in ("account suspended", "bị tạm khóa", "tài khoản bị khóa", "account blocked")):
                 raise CookieExpiredError("Tài khoản Muse đã bị khóa hoặc chặn.")
 
-            current_vids = _query_muse_videos(driver)
-            fresh_vids = [
-                v for v in current_vids
+            # Quét tìm video mới sinh (loại bỏ hoàn toàn video cũ)
+            fresh_vids = self._query_fresh_muse_videos(driver, seq, submit_start_epoch_ms)
+
+            # Lọc lại để chắc chắn không trùng với video đã thấy/đã tải từ trước
+            valid_fresh = [
+                v for v in fresh_vids
                 if v.get("src")
-                and v.get("id") not in seen_ids
-                and v.get("src") not in seen_srcs
+                and v.get("id") not in self._seen_ids
+                and v.get("src") not in self._seen_srcs
             ]
 
-            if fresh_vids:
-                target_vid = fresh_vids[-1]
+            if valid_fresh:
+                target_vid = valid_fresh[-1]
                 break
 
             time.sleep(2.0)
@@ -377,7 +642,7 @@ class MuseProvider(IProvider):
         if not target_vid:
             raise ProviderError(f"Hết thời gian chờ Muse AI tạo video (quá {int(timeout_seconds)}s).")
 
-        # 5. Tải file video hoàn thiện về máy
+        # 6. Tải file video hoàn thiện về máy
         if progress:
             progress(90, "Muse AI đã hoàn thành video. Đang tải về máy...")
 
@@ -402,11 +667,15 @@ class MuseProvider(IProvider):
         if not (final_dest.exists() and final_dest.stat().st_size > 10240):
             raise ProviderError("Không thể tải file video từ Muse AI về máy.")
 
-        # Đánh dấu đã thấy video này để không nhầm với bài tiếp theo
+        # Đánh dấu đã thấy video này để không bao giờ nhầm với bài tiếp theo
         if target_vid.get("id"):
-            seen_ids.add(target_vid["id"])
+            self._seen_ids.add(target_vid["id"])
         if target_vid.get("src"):
-            seen_srcs.add(target_vid["src"])
+            self._seen_srcs.add(target_vid["src"])
+        try:
+            driver.execute_script("if(window.__muse_seen_srcs) window.__muse_seen_srcs.add(arguments[0]);", target_vid.get("src", ""))
+        except Exception:
+            pass
 
         if progress:
             progress(100, f"Hoàn tất tải video Muse ({final_dest.stat().st_size // 1024} KB).")

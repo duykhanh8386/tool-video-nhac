@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 from playlist_ai.core.file_namer import resolve_output_file_path, sanitize_title_for_filename
 from playlist_ai.core.job_queue import JobQueueManager, JobState, PlaylistBatchRunner
+from playlist_ai.core.prompt_parser import parse_and_map_prompts
 from playlist_ai.core.prompt_parser import MappedItem, parse_and_map_prompts
 from playlist_ai.core.track_scanner import TrackInfo, natural_sort_key, scan_mp3_folder
 from playlist_ai.providers.base import CookieExpiredError, IProvider, ProviderError
@@ -399,6 +400,98 @@ class TestPlaylistAI(unittest.TestCase):
                 call_args = mock_provider.image_to_video.call_args
                 self.assertEqual(Path(call_args.kwargs["image_path"]).resolve(), fake_thumb.resolve())
                 self.assertEqual(call_args.kwargs["prompt"], DEFAULT_MASTER_VISUALIZER_PROMPT)
+
+    def test_muse_provider_rejects_pre_existing_videos_and_only_takes_fresh(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            test_img = Path(tmp_dir) / "test.png"
+            test_img.write_bytes(b"x" * 5000)
+
+            muse = MuseProvider(cookie_raw='[{"name":"session","value":"val"}]')
+            mock_driver = MagicMock()
+            mock_driver.current_window_handle = "main_window"
+            muse._driver = mock_driver
+
+            # Giả lập trước khi bấm tạo video, trên trang Muse ĐÃ CÓ 1 video cũ (id: old_vid_0, src: http://muse/old.mp4)
+            muse._seen_ids.add("old_vid_0")
+            muse._seen_srcs.add("http://muse/old.mp4")
+
+            with patch.object(muse, "_upload_image") as mock_upload, \
+                 patch.object(muse, "_mark_dom_pre_submit") as mock_mark, \
+                 patch.object(muse, "_anchor_submitted_prompt") as mock_anchor, \
+                 patch.object(muse, "_query_fresh_muse_videos") as mock_q_fresh, \
+                 patch("playlist_ai.providers.muse_provider.fill_muse_chat_prompt") as mock_fill, \
+                 patch("playlist_ai.providers.muse_provider.submit_muse_chat_prompt") as mock_sub, \
+                 patch("playlist_ai.providers.muse_provider._download_muse_video_file") as mock_dl:
+
+                mock_upload.return_value = True
+                mock_fill.return_value = True
+                mock_sub.return_value = True
+
+                # Giả lập: lần poll 1 xuất hiện video cũ (không được nhận), lần poll 2 xuất hiện video mới tạo
+                mock_q_fresh.side_effect = [
+                    [{"id": "old_vid_0", "src": "http://muse/old.mp4"}],
+                    [{"id": "fresh_vid_new", "src": "http://muse/fresh_new.mp4"}],
+                ]
+
+                def fake_dl(driver, vid, dest, down_dir):
+                    Path(dest).write_bytes(b"v" * 20000)
+                    return True
+                mock_dl.side_effect = fake_dl
+
+                out_mp4 = Path(tmp_dir) / "output.mp4"
+                res = muse.image_to_video(
+                    image_path=test_img,
+                    prompt="New Track Prompt",
+                    output_path=out_mp4,
+                )
+
+                self.assertEqual(Path(res).resolve(), out_mp4.resolve())
+                # Video được tải về máy phải là video mới, không phải video cũ
+                self.assertIn("fresh_vid_new", muse._seen_ids)
+                self.assertIn("http://muse/fresh_new.mp4", muse._seen_srcs)
+                # Đã gọi gắn cờ pre-submit và gắn anchor tin nhắn prompt
+                mock_mark.assert_called_once()
+                mock_anchor.assert_called_once()
+
+    def test_muse_provider_batch_runner_notifies_start_batch(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            out_dir = tmp / "output"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            state_file = tmp / "state.json"
+            qm = JobQueueManager(state_file=state_file)
+
+            track = TrackInfo(file_path=tmp / "song1.mp3", title="Song 1")
+            mapped = [
+                MappedItem(index=1, track=track, raw_prompt="Prompt 1", final_prompt="Prompt 1")
+            ]
+            qm.set_jobs_from_mapped_items(mapped, provider_key="muse", source_type="manual")
+
+            muse = MuseProvider(cookie_raw='[{"name":"session","value":"val"}]')
+            with patch.object(muse, "start_batch") as mock_start_b, \
+                 patch.object(muse, "start_job") as mock_start_j, \
+                 patch.object(muse, "text_to_image") as mock_t2i, \
+                 patch.object(muse, "image_to_video") as mock_i2v:
+
+                mock_t2i.return_value = tmp / "src.png"
+                (tmp / "src.png").write_bytes(b"x" * 5000)
+
+                def fake_i2v(*args, **kwargs):
+                    target = kwargs.get("output_path") or (out_dir / "out.mp4")
+                    Path(target).write_bytes(b"v" * 15000)
+                    return target
+                mock_i2v.side_effect = fake_i2v
+
+                runner = PlaylistBatchRunner(
+                    queue_manager=qm,
+                    providers={"muse": muse},
+                    output_dir=out_dir,
+                )
+                runner.run()
+
+                mock_start_b.assert_called_once()
+                mock_start_j.assert_called_once()
+                self.assertEqual(qm.jobs[0].status, "Hoàn thành")
 
 
 if __name__ == "__main__":

@@ -79,6 +79,7 @@ class WanProvider(IProvider):
         cache_path: Optional[Path] = None,
         progress: Optional[Callable[[int, str], None]] = None,
         cancelled: Optional[Callable[[], bool]] = None,
+        **kwargs: Any,
     ) -> Path:
         """
         Bước 1: Chuẩn bị ảnh nền nguồn.
@@ -116,6 +117,7 @@ class WanProvider(IProvider):
         output_path: Optional[Path] = None,
         progress: Optional[Callable[[int, str], None]] = None,
         cancelled: Optional[Callable[[], bool]] = None,
+        **kwargs: Any,
     ) -> Path:
         """
         Bước 2: Gọi workflow ComfyUI Wan 2.2 để tạo video chuyển động.

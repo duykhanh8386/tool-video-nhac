@@ -260,6 +260,15 @@ class PlaylistBatchRunner(QThread):
         completed = 0
         failed = 0
 
+        # Ghi nhận mốc thời gian người dùng bắt đầu batch để loại trừ 100% video cũ
+        batch_start_time = time.time()
+        for p in self.providers.values():
+            if hasattr(p, "start_batch"):
+                try:
+                    p.start_batch(batch_start_time)
+                except Exception:
+                    pass
+
         try:
             for idx, job in enumerate(jobs_to_run, start=1):
                 if self._stopped:
@@ -286,6 +295,12 @@ class PlaylistBatchRunner(QThread):
                     self.job_status_changed.emit(job.to_dict())
                     failed += 1
                     continue
+
+                if hasattr(provider, "start_job"):
+                    try:
+                        provider.start_job(job.id, job.final_prompt)
+                    except Exception:
+                        pass
 
                 self.log_signal.emit(f"🎬 [{idx}/{total}] Bắt đầu bài '{job.track_title}' ({provider.display_name})...")
 
@@ -425,6 +440,7 @@ class PlaylistBatchRunner(QThread):
                         output_path=target_video_file,
                         progress=lambda p, m: self.progress_signal.emit(p, f"[{idx}/{total}] {m}"),
                         cancelled=lambda: self._stopped,
+                        job_start_time=time.time(),
                     )
                     job.output_video_path = str(vid_path)
 
