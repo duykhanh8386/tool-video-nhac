@@ -44,6 +44,7 @@ from ui.youtube_accounts import YouTubeAccountsPage
 from playlist_ai import PlaylistStudioPage
 from ui.movoa_studio import MovoaStudioPage
 from ui.local_studio import LocalStudioPage
+from ui.veo_flow_studio import VeoFlowStudioPage
 from ai.local_runtime import LocalRuntimeManager
 from auth.license_manager import get_license_manager
 from ui.license_dialog import LicenseDialog
@@ -98,6 +99,7 @@ class MainWindow(QMainWindow):
             "Trang chủ", "Tạo Visual — 60 giây", "Lặp Video + Nhạc", "Trộn âm thanh",
             "Render hàng loạt", "AI Video hàng loạt", "Tài khoản YouTube", "Muse AI Studio (Cookie)",
             "Tạo Video Playlist (AI)", "Movoa AI Studio (Farm Video)", "AI Video Local (Farm Video)",
+            "Veo 3 Flow Studio (Farm Video)",
         ])
         self.navigation.setCurrentRow(0)
         self.navigation.currentRowChanged.connect(self._navigate)
@@ -122,10 +124,12 @@ class MainWindow(QMainWindow):
         self.playlist_studio = PlaylistStudioPage(self.settings)
         self.movoa_studio = MovoaStudioPage(self.settings)
         self.local_studio = LocalStudioPage(self.settings, runtime_manager=self.local_runtime)
+        self.veo_flow_studio = VeoFlowStudioPage(self.settings)
         for page in (
             self.home, self.visual, self.loop, self.audio, self.batch, self.ai_batch,
             self.youtube_accounts, self.muse_accounts, self.playlist_studio, self.movoa_studio,
             self.local_studio,
+            self.veo_flow_studio,
         ):
             self.pages.addWidget(page)
         self.home.navigate.connect(self.navigation.setCurrentRow)
@@ -138,6 +142,7 @@ class MainWindow(QMainWindow):
         self.playlist_studio.settings_changed.connect(self._save_settings)
         self.movoa_studio.settings_changed.connect(self._save_settings)
         self.local_studio.settings_changed.connect(self._save_settings)
+        self.veo_flow_studio.settings_changed.connect(self._save_settings)
         root.addWidget(self.pages, 1)
         self.setCentralWidget(shell)
 
@@ -160,6 +165,7 @@ class MainWindow(QMainWindow):
             "Tạo Visual — 60 giây", "Lặp Video + Nhạc", "Trộn âm thanh",
             "Render hàng loạt", "AI Video hàng loạt", "Tài khoản YouTube", "Muse AI Studio (Cookie)",
             "Tạo Video Playlist (AI)", "Movoa AI Studio (Farm Video)", "AI Video Local (Farm Video)",
+            "Veo 3 Flow Studio (Farm Video)",
         ), start=1):
             action = QAction(text, self)
             action.triggered.connect(lambda _checked=False, index=index: self.navigation.setCurrentRow(index))
@@ -262,6 +268,7 @@ class MainWindow(QMainWindow):
             or self.playlist_studio.busy
             or self.movoa_studio.busy
             or self.local_studio.busy
+            or self.veo_flow_studio.busy
         ):
             answer = QMessageBox.question(self, "Render đang chạy", "Cancel render và thoát ứng dụng?")
             if answer != QMessageBox.StandardButton.Yes:
@@ -280,6 +287,7 @@ class MainWindow(QMainWindow):
             self.playlist_studio.shutdown()
             self.movoa_studio.shutdown()
         self.local_studio.shutdown()
+        self.veo_flow_studio.shutdown()
         self.visual.local_runtime.stop()
         self.ai_batch.shutdown()
         self.youtube_accounts.shutdown()

@@ -1,0 +1,357 @@
+"""Unit, FFmpeg, mocked Selenium, and offscreen PySide6 tests for Veo 3 Flow Studio."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock
+
+APP_DIR = Path(__file__).resolve().parents[1]
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication
+
+from auth.veo_flow_auth import (
+    VEO_FLOW_MODELS,
+    VeoFlowAccount,
+    VeoFlowAccountStore,
+    parse_veo_flow_cookies,
+)
+from auth.veo_flow_generation import (
+    VeoFlowSettings,
+    VeoQuotaExceededError,
+    build_veo_output_path,
+    compose_veo_prompt,
+    download_flow_video_1080p,
+    ensure_video_1080p,
+    is_veo_policy_error,
+    is_veo_quota_exhausted,
+    is_veo_session_expired,
+    match_model_option_score,
+    parse_prompt_lines,
+    scan_completed_prompt_ids,
+    wait_for_flow_videos_ready,
+)
+from models.settings_model import AppSettings
+from render.ffprobe import probe_media
+from ui.veo_flow_studio import VeoFlowStudioPage
+
+
+def _resolve_media_tools() -> tuple[str, str]:
+    vendor_ffmpeg = APP_DIR / "vendor" / "bin" / "ffmpeg.exe"
+    vendor_ffprobe = APP_DIR / "vendor" / "bin" / "ffprobe.exe"
+    ffmpeg_cmd = str(vendor_ffmpeg) if vendor_ffmpeg.is_file() else (shutil.which("ffmpeg") or "ffmpeg")
+    ffprobe_cmd = str(vendor_ffprobe) if vendor_ffprobe.is_file() else (shutil.which("ffprobe") or "ffprobe")
+    return ffmpeg_cmd, ffprobe_cmd
+
+
+class TestVeoFlowCookiesAndStore(unittest.TestCase):
+    def test_parse_json_cookies_preserves_google_domains_and_filters_expired(self) -> None:
+        future_exp = int(time.time()) + 86400
+        past_exp = int(time.time()) - 3600
+        raw = (
+            "["
+            f'{{"name": "__Secure-1PSID", "value": "abc", "domain": ".google.com", "path": "/", "secure": true, "httpOnly": true, "sameSite": "no_restriction", "expirationDate": {future_exp}}},'
+            f'{{"name": "labs_sess", "value": "xyz", "domain": "labs.google", "path": "/fx", "expirationDate": {future_exp}}},'
+            f'{{"name": "old_tok", "value": "stale", "domain": ".google.com", "expirationDate": {past_exp}}},'
+            '{"name": "custom_ck", "value": "v1", "domain": ".example.com"}'
+            "]"
+        )
+        parsed = parse_veo_flow_cookies(raw)
+        names = [c["name"] for c in parsed]
+        self.assertEqual(names, ["__Secure-1PSID", "labs_sess", "custom_ck"])
+        self.assertEqual(parsed[0]["domain"], ".google.com")
+        self.assertEqual(parsed[0]["sameSite"], "None")
+        self.assertTrue(parsed[0]["httpOnly"])
+        self.assertEqual(parsed[1]["domain"], "labs.google")
+        self.assertEqual(parsed[2]["domain"], ".labs.google")
+
+    def test_parse_netscape_and_header_cookies(self) -> None:
+        future_exp = int(time.time()) + 7200
+        netscape = (
+            "# Netscape HTTP Cookie File\n"
+            f".google.com\tTRUE\t/\tTRUE\t{future_exp}\tSID\tsid_val\n"
+            "labs.google\tFALSE\t/\tTRUE\t0\tFLOW_SESSION\tsess_val\n"
+        )
+        parsed_net = parse_veo_flow_cookies(netscape)
+        self.assertEqual(len(parsed_net), 2)
+        self.assertEqual(parsed_net[0]["domain"], ".google.com")
+        self.assertEqual(parsed_net[0]["expiry"], future_exp)
+        self.assertEqual(parsed_net[1]["domain"], "labs.google")
+        self.assertNotIn("expiry", parsed_net[1])
+
+        header = "SID=aaa; HSID=bbb"
+        parsed_hdr = parse_veo_flow_cookies(header)
+        self.assertEqual([c["name"] for c in parsed_hdr], ["SID", "HSID"])
+
+    def test_account_store_crud_and_imports(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = VeoFlowAccountStore(root / "veo_accounts.json", profiles_dir=root / "profiles")
+
+            a1 = store.create_account("", "User1@gmail.com")
+            self.assertEqual(a1.name, "Veo 1")
+            self.assertEqual(a1.email, "user1@gmail.com")
+            self.assertTrue(Path(a1.profile_dir).is_dir())
+            self.assertEqual(store.next_name(), "Veo 2")
+
+            a2 = store.import_from_json(
+                '[{"name": "SID", "value": "val1", "domain": ".google.com"}]',
+                default_email="user2@gmail.com",
+            )
+            self.assertEqual(a2.name, "Veo 2")
+            self.assertEqual(a2.email, "user2@gmail.com")
+            self.assertEqual(len(a2.cookies), 1)
+
+            folder = root / "cookie_drop"
+            folder.mkdir()
+            (folder / "user3@gmail.com.txt").write_text("SID=val3; HSID=val4", encoding="utf-8")
+            imported = store.import_from_folder(folder)
+            self.assertEqual(len(imported), 1)
+            self.assertEqual(imported[0].email, "user3@gmail.com")
+
+            store.set_enabled(a1.account_id, False)
+            self.assertFalse(store.get(a1.account_id).enabled)
+            store.update_email(a1.account_id, "updated@gmail.com")
+            self.assertEqual(store.get(a1.account_id).email, "updated@gmail.com")
+            store.update_status(a1.account_id, "active", "OK", last_checked="04/12 15:00")
+            self.assertIn("Đang hoạt động", store.get(a1.account_id).status_display)
+
+            self.assertTrue(store.delete(a1.account_id))
+            self.assertIsNone(store.get(a1.account_id))
+            store.clear_all()
+            self.assertEqual(store.all(), [])
+
+
+class TestVeoFlowHelpersAndMedia(unittest.TestCase):
+    def test_prompt_parsing_output_paths_and_resume_scan(self) -> None:
+        lines = parse_prompt_lines("  scene one \n\n scene two\n")
+        self.assertEqual(lines, ["scene one", "scene two"])
+        self.assertEqual(compose_veo_prompt("scene one", "4K cinematic"), "scene one, 4K cinematic")
+        self.assertEqual(compose_veo_prompt("scene one, 4K cinematic", "4K cinematic"), "scene one, 4K cinematic")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            p_single = build_veo_output_path(out_dir, 1, "Golden sunrise forest", variant_index=1, total_variants=1)
+            self.assertTrue(p_single.name.startswith("Prompt0001_"))
+            self.assertTrue(p_single.name.endswith(".mp4"))
+
+            v1 = build_veo_output_path(out_dir, 2, "Ocean sunset", variant_index=1, total_variants=4)
+            v2 = build_veo_output_path(out_dir, 2, "Ocean sunset", variant_index=2, total_variants=4)
+            self.assertIn("Prompt0002_v1_", v1.name)
+            self.assertIn("Prompt0002_v2_", v2.name)
+
+            p_single.write_bytes(b"x" * 12000)
+            v1.write_bytes(b"x" * 12000)
+            # Only 1 of 2 needed for prompt 2, while prompt 1 has 1 file:
+            self.assertEqual(scan_completed_prompt_ids(out_dir, outputs_per_prompt=1), {1, 2})
+            self.assertEqual(scan_completed_prompt_ids(out_dir, outputs_per_prompt=2), set())
+
+    def test_error_detection_and_model_matching(self) -> None:
+        # Must NOT false-positive on Flow's free generation cost info
+        self.assertFalse(is_veo_quota_exhausted("Quá trình tạo sẽ tốn 0 tín dụng"))
+        self.assertFalse(is_veo_quota_exhausted("This generation will cost 0 credits"))
+        self.assertTrue(is_veo_quota_exhausted("Bạn không đủ tín dụng để tạo video"))
+        self.assertTrue(is_veo_quota_exhausted("You've reached your daily limit"))
+        self.assertTrue(is_veo_quota_exhausted("Số dư còn 0 tín dụng"))
+
+        self.assertTrue(is_veo_policy_error("Prompt violates safety policy"))
+        self.assertFalse(is_veo_policy_error("Video is ready to download"))
+
+        self.assertTrue(is_veo_session_expired("https://accounts.google.com/v3/signin", ""))
+        self.assertTrue(is_veo_session_expired("https://labs.google/fx/vi/tools/flow", "Sign in with Google"))
+        self.assertFalse(is_veo_session_expired("https://labs.google/fx/vi/tools/flow", "Veo 3.1 - Lite"))
+
+        desired = "Veo 3.1 - Lite [Lower Priority]"
+        s_exact = match_model_option_score("Veo 3.1 - Lite [Lower Priority]", desired)
+        s_lite = match_model_option_score("Veo 3.1 - Lite", desired)
+        s_fast = match_model_option_score("Veo 3.1 - Fast", desired)
+        self.assertGreater(s_exact, s_lite)
+        self.assertGreater(s_lite, s_fast)
+
+    def test_ensure_video_1080p_with_real_ffmpeg(self) -> None:
+        ffmpeg_cmd, ffprobe_cmd = _resolve_media_tools()
+        if not Path(ffmpeg_cmd).is_file() and not shutil.which("ffmpeg"):
+            self.skipTest("FFmpeg is not installed on PATH or vendor/bin")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            low_res = root / "sample_320x180.mp4"
+            cmd_low = [
+                ffmpeg_cmd, "-hide_banner", "-y",
+                "-f", "lavfi", "-i", "testsrc=size=320x180:rate=24",
+                "-t", "1.0",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                str(low_res),
+            ]
+            r1 = subprocess.run(cmd_low, capture_output=True, check=False)
+            self.assertEqual(r1.returncode, 0, msg=r1.stderr.decode("utf-8", errors="replace"))
+
+            out_up = root / "upscaled_1080p.mp4"
+            saved_p, w, h, upscaled = ensure_video_1080p(
+                low_res,
+                out_up,
+                aspect_ratio="16:9",
+                ensure_1080p_ffmpeg=True,
+                ffmpeg_path=ffmpeg_cmd,
+                ffprobe_path=ffprobe_cmd,
+            )
+            self.assertTrue(upscaled)
+            self.assertEqual((w, h), (1920, 1080))
+            info_up = probe_media(str(saved_p), ffprobe_cmd)
+            self.assertEqual((info_up.width, info_up.height), (1920, 1080))
+
+            # Passthrough check when already 1920x1080
+            out_pass = root / "passthrough_1080p.mp4"
+            saved_pass, pw, ph, upscaled_pass = ensure_video_1080p(
+                saved_p,
+                out_pass,
+                aspect_ratio="16:9",
+                ensure_1080p_ffmpeg=True,
+                ffmpeg_path=ffmpeg_cmd,
+                ffprobe_path=ffprobe_cmd,
+            )
+            self.assertFalse(upscaled_pass)
+            self.assertEqual((pw, ph), (1920, 1080))
+            self.assertTrue(saved_pass.is_file())
+
+
+class TestVeoFlowMockedSelenium(unittest.TestCase):
+    def test_wait_ignores_baseline_videos_and_returns_new_only(self) -> None:
+        mock_driver = MagicMock()
+        mock_driver.current_url = "https://labs.google/fx/vi/tools/flow/project/123"
+        snap_baseline_and_new = [
+            {"index": 0, "key": "old_vid_1", "src": "https://cdn/old.mp4", "ready_state": 4, "width": 1280, "height": 720},
+            {"index": 1, "key": "new_vid_2", "src": "https://cdn/new.mp4", "ready_state": 4, "width": 1920, "height": 1080},
+        ]
+        # Sequence per poll: check_flow_page_errors -> snapshot_flow_videos -> is_flow_generating
+        responses = [
+            {"alerts": [], "body": "Veo 3.1 - Lite"},
+            [{"index": 0, "key": "old_vid_1", "src": "https://cdn/old.mp4", "ready_state": 4}],
+            [True, "generating"],
+            {"alerts": [], "body": "Veo 3.1 - Lite"},
+            snap_baseline_and_new,
+            [False, ""],
+        ]
+        mock_driver.execute_script.side_effect = lambda *_args: responses.pop(0) if responses else []
+
+        videos = wait_for_flow_videos_ready(
+            mock_driver,
+            baseline_keys={"old_vid_1"},
+            expected_count=1,
+            timeout=10.0,
+            poll_interval=0.05,
+        )
+        self.assertEqual(len(videos), 1)
+        self.assertEqual(videos[0]["key"], "new_vid_2")
+
+    def test_wait_raises_quota_error_on_credit_exhaustion(self) -> None:
+        mock_driver = MagicMock()
+        mock_driver.current_url = "https://labs.google/fx/vi/tools/flow"
+        mock_driver.execute_script.return_value = {
+            "alerts": ["Bạn không đủ tín dụng để tạo thêm video."],
+            "body": "Bạn không đủ tín dụng",
+        }
+        with self.assertRaises(VeoQuotaExceededError):
+            wait_for_flow_videos_ready(mock_driver, baseline_keys=set(), expected_count=1, timeout=5.0)
+
+    def test_download_detects_new_mp4_after_1080p_menu_click(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dl_dir = Path(tmp)
+            mock_driver = MagicMock()
+
+            def fake_exec(script, *args):
+                if "clicked_download" in script:
+                    return "clicked_download"
+                if "opts" in str(args) or "1080p" in str(args):
+                    target = dl_dir / "veo_flow_output_1080p.mp4"
+                    target.write_bytes(b"0" * 20480)
+                    return "1080p"
+                return False
+
+            mock_driver.execute_script.side_effect = fake_exec
+            downloaded = download_flow_video_1080p(
+                mock_driver,
+                {"index": 0, "key": "k1", "src": "https://cdn/vid.mp4"},
+                dl_dir,
+                target_resolution="1080p",
+                timeout=10.0,
+            )
+            self.assertEqual(downloaded.name, "veo_flow_output_1080p.mp4")
+            self.assertGreater(downloaded.stat().st_size, 10240)
+
+
+class TestVeoFlowStudioUI(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_ui_prompt_badges_settings_and_table_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = VeoFlowAccountStore(root / "accounts.json", profiles_dir=root / "profiles")
+            acc = store.import_from_json(
+                '[{"name": "SID", "value": "tok123", "domain": ".google.com"}]',
+                default_name="Veo 1",
+                default_email="farm1@gmail.com",
+            )
+            settings = AppSettings()
+            page = VeoFlowStudioPage(settings, account_store=store)
+
+            self.assertEqual(page.badge_total.text(), "📋 Tổng 0")
+            page.prompt.setPlainText("Cinematic sunrise\nMisty mountains")
+            self.assertEqual(page.badge_total.text(), "📋 Tổng 2")
+            self.assertEqual(page.badge_remaining.text(), "⏳ Còn 2")
+            self.assertEqual(page.overall_progress.format(), "0 / 2 video (0.0%)")
+
+            # Verify settings persistence
+            page.model_combo.setCurrentText("Veo 3.1 - Fast")
+            page.resolution_combo.setCurrentText("1080p")
+            page.outputs_combo.setCurrentIndex(page.outputs_combo.findData(4))
+            page.aspect_ratio_combo.setCurrentText("9:16")
+            self.assertEqual(settings.veo_flow_model, "Veo 3.1 - Fast")
+            self.assertEqual(settings.veo_flow_resolution, "1080p")
+            self.assertEqual(settings.veo_flow_outputs_per_prompt, 4)
+            self.assertEqual(settings.veo_flow_aspect_ratio, "9:16")
+
+            # Verify realtime status styling
+            page._update_account_realtime_row(acc.account_id, "running", "▶ Đang chạy tạo video")
+            st_item = page.accounts_table.item(0, 4)
+            self.assertEqual(st_item.background().color().name(), "#ecfdf5")
+
+            page._update_account_realtime_row(acc.account_id, "quota", "⛔ Hết tín dụng")
+            self.assertEqual(st_item.background().color().name(), "#fee2e2")
+
+            # Clear UI
+            page._clear_ui()
+            self.assertEqual(page.prompt.toPlainText(), "")
+            self.assertEqual(page.badge_total.text(), "📋 Tổng 0")
+            page.shutdown()
+
+    def test_main_window_registers_veo_flow_studio(self) -> None:
+        from main import MainWindow
+
+        win = MainWindow()
+        try:
+            nav_items = [win.navigation.item(i).text() for i in range(win.navigation.count())]
+            self.assertIn("Veo 3 Flow Studio (Farm Video)", nav_items)
+            self.assertEqual(nav_items[-1], "Veo 3 Flow Studio (Farm Video)")
+            self.assertEqual(win.pages.count(), len(nav_items))
+            idx = nav_items.index("Veo 3 Flow Studio (Farm Video)")
+            self.assertIsInstance(win.pages.widget(idx), VeoFlowStudioPage)
+        finally:
+            win.veo_flow_studio.shutdown()
+            win.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

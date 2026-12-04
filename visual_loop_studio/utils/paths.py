@@ -20,10 +20,12 @@ CACHE_DIR = USER_DATA_ROOT / "cache"
 LOG_DIR = USER_DATA_ROOT / "logs"
 MOVOA_PROFILES_DIR = USER_DATA_ROOT / "MovoaChromeProfiles"
 MOVOA_ACCOUNTS_FILE = DATA_DIR / "movoa_accounts.json"
+VEO_FLOW_PROFILES_DIR = USER_DATA_ROOT / "VeoFlowChromeProfiles"
+VEO_FLOW_ACCOUNTS_FILE = DATA_DIR / "veo_flow_accounts.json"
 
 
 def ensure_app_dirs() -> None:
-    for path in (DATA_DIR, CACHE_DIR, LOG_DIR, MOVOA_PROFILES_DIR):
+    for path in (DATA_DIR, CACHE_DIR, LOG_DIR, MOVOA_PROFILES_DIR, VEO_FLOW_PROFILES_DIR):
         path.mkdir(parents=True, exist_ok=True)
 
 

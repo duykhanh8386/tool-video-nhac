@@ -36,6 +36,7 @@ a = Analysis(
     datas=[*playwright_datas, *selenium_datas, *pywinauto_datas, *certifi_datas, (str(icon_png), "assets")],
     hiddenimports=[
         "PySide6.QtCore", "PySide6.QtGui", "PySide6.QtWidgets", "cv2", "numpy",
+        "auth.veo_flow_auth", "auth.veo_flow_generation", "ui.veo_flow_studio",
         "ai.providers.byteplus_seedance", "ai.providers.comfyui_provider", "ai.providers.veo_provider",
         "auth.google_youtube", "auth.youtube_studio", "ui.youtube_accounts",
         "auth.muse_login", "auth.muse_generation", "auth.muse_sessions", "auth.muse_video_batch",
