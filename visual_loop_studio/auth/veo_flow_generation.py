@@ -2692,7 +2692,7 @@ class VeoFlowBatchRunnerThread(QThread):
                     gen_timeout = float(self.settings.generation_timeout or 900.0)
                     known_video_keys: set[str] = set()
                     for base_v in snapshot_flow_videos(driver):
-                        known_video_keys |= _video_item_identifiers(base_v)
+                        known_video_keys.update(_video_item_identifiers(base_v))
 
                     known_failed_cards, _ = count_flow_failed_cards(driver)
                     consecutive_unusual_f5 = 0
@@ -2701,7 +2701,7 @@ class VeoFlowBatchRunnerThread(QThread):
                     in_flight: list[dict[str, Any]] = []
 
                     def _requeue_job(job_dict: dict[str, Any], max_retries: int = 2) -> None:
-                        nonlocal failed_count
+                        nonlocal completed_count, failed_count
                         if job_dict.get("saved_paths"):
                             with stats_lock:
                                 completed_count += 1
@@ -2748,7 +2748,7 @@ class VeoFlowBatchRunnerThread(QThread):
                         for v_item in newly_finished[:max_expected_remaining]:
                             if self._stopped or not in_flight:
                                 break
-                            known_video_keys |= _video_item_identifiers(v_item)
+                            known_video_keys.update(_video_item_identifiers(v_item))
                             target_job = _pick_matching_in_flight_job(in_flight, v_item)
                             pid = target_job["prompt_id"]
                             v_idx = len(target_job["saved_paths"]) + 1

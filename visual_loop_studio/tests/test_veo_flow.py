@@ -36,6 +36,7 @@ from auth.veo_flow_auth import (
     resolve_matching_chromedriver,
 )
 from auth.veo_flow_generation import (
+    VeoFlowBatchRunnerThread,
     VeoFlowSettings,
     VeoQuotaExceededError,
     _is_video_item_ready,
@@ -776,6 +777,108 @@ class TestVeoFlowMockedSelenium(unittest.TestCase):
         mock_driver.refresh.assert_called_once()
         mock_ws.assert_called_once()
         mock_cfg.assert_called_once()
+
+    def test_batch_runner_5_prompt_pipeline_harvests_and_refills_without_unbound_local(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prof = root / "profile"
+            (prof / "Default" / "Network").mkdir(parents=True, exist_ok=True)
+            (prof / "Local State").write_text("{}", encoding="utf-8")
+            (prof / "Default" / "Network" / "Cookies").write_bytes(b"sqlite")
+            out_dir = root / "output"
+
+            acc = VeoFlowAccount(
+                account_id="veo_1",
+                name="Veo 1",
+                email="u@gmail.com",
+                profile_dir=str(prof),
+                auth_mode="profile",
+                enabled=True,
+            )
+            prompts = [(i, f"Scenic travel prompt {i}", None) for i in range(1, 7)]
+            settings = VeoFlowSettings(pipeline_size=5, generation_timeout=30.0, download_timeout=10.0)
+            runner = VeoFlowBatchRunnerThread(acc_list := [acc], prompts, out_dir, settings, concurrency=1, headless=True)
+            del acc_list
+
+            events: list[tuple[str, int]] = []
+            logs: list[str] = []
+            finished: list[tuple[bool, str]] = []
+            runner.log_signal.connect(logs.append)
+            runner.batch_finished_signal.connect(lambda ok, msg: finished.append((ok, msg)))
+
+            submitted_ids: list[int] = []
+            snap_phase = {"after_batch_one": False}
+            mock_driver = MagicMock()
+
+            def fake_fill(_drv, txt):
+                pid = int(txt.rsplit(" ", 1)[-1])
+                submitted_ids.append(pid)
+                events.append(("submit", pid))
+                return True
+
+            def fake_snapshot(_drv):
+                if not submitted_ids:
+                    return []
+                if not snap_phase["after_batch_one"]:
+                    snap_phase["after_batch_one"] = True
+                    ready_pids = [submitted_ids[0]]
+                else:
+                    ready_pids = list(submitted_ids)
+                return [
+                    {
+                        "index": idx,
+                        "kind": "tile",
+                        "key": f"tile_{pid}",
+                        "src": "",
+                        "img_src": f"https://cdn.example/tile_{pid}.jpg",
+                        "card_id": f"card_{pid}",
+                        "prompt_hint": f"Scenic travel prompt {pid}",
+                    }
+                    for idx, pid in enumerate(ready_pids)
+                ]
+
+            def fake_download(_drv, v_item, dl_dir, **_kwargs):
+                pid = int(str(v_item["key"]).split("_")[1])
+                raw = Path(dl_dir) / f"raw_{pid}.mp4"
+                raw.write_bytes(b"0" * 20480)
+                return raw
+
+            def fake_ensure_1080p(raw_dl, dest_path, **_kwargs):
+                shutil.copy2(raw_dl, dest_path)
+                pid = int(Path(dest_path).name[6:10])
+                events.append(("save", pid))
+                return Path(dest_path), 1920, 1080, False
+
+            with (
+                patch("auth.veo_flow_generation.create_veo_flow_chrome_driver", return_value=mock_driver),
+                patch("auth.veo_flow_generation.wait_for_veo_flow_login", return_value=(True, "u@gmail.com", "OK")),
+                patch("auth.veo_flow_generation._has_new_project_button", return_value=False),
+                patch("auth.veo_flow_generation.ensure_flow_project_workspace", return_value=True),
+                patch("auth.veo_flow_generation.apply_flow_settings", return_value={"outputs_per_prompt": "x1"}),
+                patch("auth.veo_flow_generation.fill_flow_prompt", side_effect=fake_fill),
+                patch("auth.veo_flow_generation.submit_flow_prompt", return_value=True),
+                patch("auth.veo_flow_generation._wait_composer_cleared"),
+                patch("auth.veo_flow_generation.check_flow_page_errors", return_value=("", "")),
+                patch("auth.veo_flow_generation.count_flow_failed_cards", return_value=(0, "")),
+                patch("auth.veo_flow_generation.snapshot_flow_videos", side_effect=fake_snapshot),
+                patch("auth.veo_flow_generation.download_flow_video_1080p", side_effect=fake_download),
+                patch("auth.veo_flow_generation.ensure_video_1080p", side_effect=fake_ensure_1080p),
+                patch("auth.veo_flow_generation.time.sleep", return_value=None),
+            ):
+                runner.run()
+
+            self.assertEqual(finished, [(True, "Hoàn tất Farm Veo 3: 6/6 prompt thành công, 0 lỗi.")])
+            self.assertEqual(events[:7], [
+                ("submit", 1),
+                ("submit", 2),
+                ("submit", 3),
+                ("submit", 4),
+                ("submit", 5),
+                ("save", 1),
+                ("submit", 6),
+            ])
+            self.assertEqual(sorted(pid for kind, pid in events if kind == "save"), [1, 2, 3, 4, 5, 6])
+            self.assertFalse(any("cannot access local variable" in line for line in logs))
 
 
 class TestVeoFlowStudioUI(unittest.TestCase):
