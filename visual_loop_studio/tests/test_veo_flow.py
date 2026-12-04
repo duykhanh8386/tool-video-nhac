@@ -10,7 +10,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 APP_DIR = Path(__file__).resolve().parents[1]
 if str(APP_DIR) not in sys.path:
@@ -33,11 +33,13 @@ from auth.veo_flow_generation import (
     VeoFlowSettings,
     VeoQuotaExceededError,
     _is_video_item_ready,
+    _normalize_media_url,
     _pick_matching_in_flight_job,
     _select_flow_model,
     _video_item_identifiers,
     apply_flow_settings,
     build_veo_output_path,
+    check_flow_page_errors,
     compose_veo_prompt,
     download_flow_video_1080p,
     ensure_flow_project_workspace,
@@ -46,8 +48,10 @@ from auth.veo_flow_generation import (
     is_veo_queue_full_error,
     is_veo_quota_exhausted,
     is_veo_session_expired,
+    is_veo_unusual_activity_error,
     match_model_option_score,
     parse_prompt_lines,
+    recover_flow_workspace_via_f5,
     scan_completed_prompt_ids,
     wait_for_flow_videos_ready,
 )
@@ -270,6 +274,21 @@ class TestVeoFlowHelpersAndMedia(unittest.TestCase):
         self.assertTrue(is_veo_queue_full_error("Too many concurrent generations, please wait until one finishes"))
         self.assertTrue(is_veo_queue_full_error("Hàng đợi đầy, tối đa 5 video"))
         self.assertFalse(is_veo_quota_exhausted("Too many concurrent generations, please wait until one finishes"))
+
+        self.assertTrue(is_veo_unusual_activity_error("Chúng tôi phát hiện hoạt động bất thường từ tài khoản của bạn"))
+        self.assertTrue(is_veo_unusual_activity_error("Không tạo được video lúc này, vui lòng thử lại"))
+        self.assertTrue(is_veo_unusual_activity_error("Unusual activity detected. Failed to generate video."))
+        self.assertFalse(is_veo_unusual_activity_error("Video is ready to download"))
+        self.assertFalse(is_veo_unusual_activity_error("Quá trình tạo sẽ tốn 0 tín dụng"))
+
+        url_v1 = "https://storage.googleapis.com/flow-vid/clip.mp4?id=abc123&Expires=111&Signature=sigA"
+        url_v2 = "https://storage.googleapis.com/flow-vid/clip.mp4?id=abc123&Expires=999&Signature=sigB"
+        url_other = "https://storage.googleapis.com/flow-vid/clip.mp4?id=other999&Expires=111&Signature=sigA"
+        self.assertEqual(_normalize_media_url(url_v1), _normalize_media_url(url_v2))
+        self.assertNotEqual(_normalize_media_url(url_v1), _normalize_media_url(url_other))
+        ids_v1 = _video_item_identifiers({"key": url_v1, "src": url_v1})
+        ids_v2 = _video_item_identifiers({"key": url_v2, "src": url_v2})
+        self.assertTrue(bool(ids_v1 & ids_v2))
 
         tile_item = {
             "index": 0,
@@ -543,6 +562,46 @@ class TestVeoFlowMockedSelenium(unittest.TestCase):
             self.assertEqual(downloaded.name, "veo_right_click_1080p.mp4")
             self.assertTrue(state["ctx_sent"])
             self.assertTrue(state["stamped"])
+
+    def test_check_flow_page_errors_unusual_activity_and_known_failed_card_guard(self) -> None:
+        mock_driver = MagicMock()
+        mock_driver.current_url = "https://flow.google.com/project/xyz"
+        mock_driver.execute_script.side_effect = [
+            {"alerts": ["Phát hiện hoạt động bất thường, vui lòng thử lại"], "body": "", "failedCardCount": 0, "failedCardSnippet": ""},
+            {"alerts": [], "body": "", "failedCardCount": 2, "failedCardSnippet": "Không tạo được video"},
+            {"alerts": [], "body": "", "failedCardCount": 1, "failedCardSnippet": "Không tạo được video"},
+        ]
+
+        kind1, msg1 = check_flow_page_errors(mock_driver, known_failed_cards=1)
+        self.assertEqual(kind1, "unusual_activity")
+        self.assertIn("hoạt động bất thường", msg1.lower())
+
+        kind2, msg2 = check_flow_page_errors(mock_driver, known_failed_cards=1)
+        self.assertEqual(kind2, "unusual_activity")
+        self.assertIn("Không tạo được video", msg2)
+
+        # Existing known failed card after F5 must NOT re-trigger F5 loop
+        kind3, msg3 = check_flow_page_errors(mock_driver, known_failed_cards=1)
+        self.assertEqual((kind3, msg3), ("", ""))
+
+    def test_recover_flow_workspace_via_f5_refreshes_and_reapplies_settings(self) -> None:
+        mock_driver = MagicMock()
+        mock_driver.current_url = "https://flow.google.com/project/xyz"
+        mock_settings = VeoFlowSettings(model="Veo 3.1 - Lite [Lower Priority]")
+
+        with (
+            patch("auth.veo_flow_generation.time.sleep", return_value=None),
+            patch("auth.veo_flow_generation.wait_for_veo_flow_login", return_value=(True, "u@gmail.com", "OK")),
+            patch("auth.veo_flow_generation.has_interactive_captcha_challenge", return_value=False),
+            patch("auth.veo_flow_generation.ensure_flow_project_workspace", return_value=True) as mock_ws,
+            patch("auth.veo_flow_generation.apply_flow_settings", return_value={"model": "Veo 3.1 - Lite [Lower Priority]"}) as mock_cfg,
+        ):
+            ok = recover_flow_workspace_via_f5(mock_driver, mock_settings, start_url="https://flow.google.com/")
+
+        self.assertTrue(ok)
+        mock_driver.refresh.assert_called_once()
+        mock_ws.assert_called_once()
+        mock_cfg.assert_called_once()
 
 
 class TestVeoFlowStudioUI(unittest.TestCase):

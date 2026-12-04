@@ -13,6 +13,7 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
 from PySide6.QtCore import QThread, Signal
@@ -46,6 +47,10 @@ class VeoPromptRejectedError(RuntimeError):
     """Raised when a specific prompt fails Flow safety/policy moderation."""
 
 
+class VeoUnusualActivityError(RuntimeError):
+    """Raised when Google Flow flags unusual activity or transient generation failure requiring F5 recovery."""
+
+
 @dataclass
 class VeoFlowSettings:
     start_url: str = VEO_FLOW_START_URL
@@ -58,6 +63,7 @@ class VeoFlowSettings:
     ensure_1080p_ffmpeg: bool = True
     style_suffix: str = ""
     pipeline_size: int = 5
+    max_unusual_retries: int = 5
     generation_timeout: float = 900.0
     download_timeout: float = 240.0
     ffmpeg_path: str = "ffmpeg"
@@ -179,8 +185,42 @@ def is_veo_queue_full_error(text: str) -> bool:
     return any(m in lower for m in markers)
 
 
+def is_veo_unusual_activity_error(text: str) -> bool:
+    """Detect Google Flow unusual-activity flags or transient generation failures recoverable via F5."""
+    if not text:
+        return False
+    lower = text.lower()
+    markers = (
+        "hoạt động bất thường",
+        "hành vi bất thường",
+        "lưu lượng truy cập bất thường",
+        "unusual activity",
+        "suspicious activity",
+        "unusual traffic",
+        "không tạo được video",
+        "không thể tạo video",
+        "không thể tạo",
+        "tạo thất bại",
+        "tạo video thất bại",
+        "failed to generate",
+        "unable to generate",
+        "couldn't generate",
+        "could not generate",
+        "generation failed",
+        "something went wrong",
+        "đã xảy ra lỗi",
+        "try again later",
+        "thử lại sau",
+        "vui lòng thử lại",
+        "please try again",
+        "tạm thời không thể",
+        "temporarily unavailable",
+    )
+    return any(m in lower for m in markers)
+
+
 def is_veo_policy_error(text: str) -> bool:
-    """Detect Flow safety/policy prompt rejection messages."""
+    """Detect strict Flow safety/policy prompt rejection messages."""
     if not text:
         return False
     lower = text.lower()
@@ -193,16 +233,31 @@ def is_veo_policy_error(text: str) -> bool:
         "moderation",
         "inappropriate",
         "không phù hợp",
-        "unable to generate",
-        "couldn't generate",
-        "could not generate",
-        "failed to generate",
-        "không thể tạo",
-        "tạo thất bại",
-        "something went wrong",
-        "đã xảy ra lỗi",
+        "guideline",
+        "nguyên tắc",
+        "content blocked",
     )
     return any(m in lower for m in markers)
+
+
+def has_interactive_captcha_challenge(driver: Any) -> bool:
+    """Detect visible interactive CAPTCHA / human verification challenges without bypassing them."""
+    script = """
+        const selectors = [
+            'iframe[src*="recaptcha/api2/bframe"]',
+            'iframe[src*="hcaptcha"]',
+            'iframe[src*="challenges.cloudflare.com"]'
+        ];
+        for (const frame of document.querySelectorAll(selectors.join(','))) {
+            const r = frame.getBoundingClientRect();
+            if (r.width > 120 && r.height > 120) return true;
+        }
+        return false;
+    """
+    try:
+        return bool(driver.execute_script(script))
+    except Exception:
+        return False
 
 
 def is_veo_session_expired(url: str, text: str) -> bool:
@@ -1229,6 +1284,44 @@ def _is_video_item_ready(item: dict[str, Any]) -> bool:
     )
 
 
+_VOLATILE_MEDIA_QUERY_KEYS = frozenset({
+    "expires",
+    "signature",
+    "x-goog-signature",
+    "x-goog-date",
+    "x-goog-credential",
+    "x-goog-expires",
+    "x-goog-signedheaders",
+    "x-goog-algorithm",
+    "googleaccessid",
+    "token",
+    "authuser",
+    "key",
+    "sig",
+    "t",
+    "_ts",
+})
+
+
+def _normalize_media_url(url: str) -> str:
+    """Strip volatile signed/expiry query parameters so saved URLs stay comparable after F5."""
+    raw = str(url or "").strip()
+    if not raw or not raw.lower().startswith(("http://", "https://")):
+        return raw
+    try:
+        parts = urlsplit(raw)
+        kept = [
+            (k, v)
+            for k, v in parse_qsl(parts.query, keep_blank_values=True)
+            if k.lower() not in _VOLATILE_MEDIA_QUERY_KEYS
+        ]
+        if len(kept) == len(parse_qsl(parts.query, keep_blank_values=True)) and not parts.fragment:
+            return raw
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(kept, doseq=True), ""))
+    except Exception:
+        return raw
+
+
 def _video_item_identifiers(item: dict[str, Any]) -> set[str]:
     """Return all stable identifiers associated with a Flow video/tile item."""
     if not isinstance(item, dict):
@@ -1238,6 +1331,9 @@ def _video_item_identifiers(item: dict[str, Any]) -> set[str]:
         val = str(item.get(field_name) or "").strip()
         if val:
             ids.add(val)
+            norm = _normalize_media_url(val)
+            if norm:
+                ids.add(norm)
     return ids
 
 
@@ -1423,17 +1519,106 @@ def is_flow_generating(driver: Any) -> tuple[bool, str]:
     return False, ""
 
 
-def check_flow_page_errors(driver: Any) -> tuple[str, str]:
-    """Check visible alerts/toasts/dialogs on Google Flow for quota, session, or policy errors.
+_FLOW_COUNT_CARDS_JS_HELPER = """
+    const collectMediaCards = () => {
+        const isSidebar = el => !!el.closest('aside, nav, header, .settings-content');
+        const isVis = el => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const findCard = (el) => {
+            let cur = el.parentElement;
+            let best = el.parentElement || el;
+            for (let i = 0; i < 6 && cur && !['MAIN', 'BODY'].includes(cur.tagName); i++) {
+                const bigMedias = Array.from(cur.querySelectorAll('video, img')).filter(m => {
+                    const r = m.getBoundingClientRect();
+                    return r.width >= 100 && r.height >= 60;
+                });
+                if (bigMedias.length > 1) break;
+                best = cur;
+                cur = cur.parentElement;
+            }
+            return best;
+        };
+        const cards = new Set();
+        const root = document.querySelector('main') || document.body;
+        if (!root) return [];
+        Array.from(root.querySelectorAll('video, img, [role="progressbar"], mat-spinner, mat-progress-spinner')).forEach(el => {
+            if (isSidebar(el) || !isVis(el)) return;
+            const card = findCard(el);
+            if (card && !isSidebar(card)) cards.add(card);
+        });
+        return Array.from(cards);
+    };
+"""
 
-    Returns `(error_type, message)` where `error_type` is `""`, `"quota"`, `"session"`, or `"policy"`.
+
+def count_flow_generating_cards(driver: Any) -> int:
+    """Count distinct visible media cards inside Flow workspace that are still actively generating."""
+    script = _FLOW_COUNT_CARDS_JS_HELPER + """
+        const isVis = el => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        let count = 0;
+        for (const card of collectMediaCards()) {
+            const busyEl = card.querySelector('mat-spinner, mat-progress-spinner, [role="progressbar"], .animate-spin, svg.animate-spin');
+            const txt = (card.innerText || '').toLowerCase();
+            if ((busyEl && isVis(busyEl)) || /\\b\\d{1,3}%\\b|đang tạo|generating|trong hàng đợi|queued|đang xử lý|đang kết xuất/.test(txt)) {
+                if (!/failed|thất bại|không thể tạo|không tạo được|hoạt động bất thường|unusual activity/.test(txt)) {
+                    count++;
+                }
+            }
+        }
+        return count;
+    """
+    try:
+        return max(0, int(driver.execute_script(script) or 0))
+    except Exception:
+        return 0
+
+
+def count_flow_failed_cards(driver: Any) -> tuple[int, str]:
+    """Count distinct visible failed/unusual-activity cards inside `<main>` and return `(count, first_snippet)`."""
+    script = _FLOW_COUNT_CARDS_JS_HELPER + """
+        let count = 0;
+        let firstSnippet = '';
+        for (const card of collectMediaCards()) {
+            const txt = (card.innerText || '').replace(/\\s+/g, ' ').trim();
+            const low = txt.toLowerCase();
+            if (/hoạt động bất thường|unusual activity|suspicious activity|lưu lượng truy cập bất thường|không tạo được video|không thể tạo|tạo thất bại|failed to generate|unable to generate|couldn't generate|could not generate|something went wrong|đã xảy ra lỗi/.test(low)) {
+                count++;
+                if (!firstSnippet) firstSnippet = txt.slice(0, 140);
+            }
+        }
+        return { count: count, snippet: firstSnippet };
+    """
+    try:
+        res = driver.execute_script(script)
+        if isinstance(res, dict):
+            return max(0, int(res.get("count") or 0)), str(res.get("snippet") or "")
+    except Exception:
+        pass
+    return 0, ""
+
+
+def check_flow_page_errors(driver: Any, *, known_failed_cards: int = 0) -> tuple[str, str]:
+    """Check visible alerts/toasts/dialogs and failed cards on Google Flow.
+
+    Returns `(error_type, message)` where `error_type` is `""`, `"quota"`, `"session"`,
+    `"policy"`, `"queue_full"`, or `"unusual_activity"`.
     """
     cur_url = str(getattr(driver, "current_url", "") or "")
-    script = """
+    script = _FLOW_COUNT_CARDS_JS_HELPER + """
         const selectors = [
             '[role="alert"]',
             'mat-snack-bar-container',
             '.mdc-snackbar',
+            '.mat-mdc-snack-bar-label',
+            '[aria-live="assertive"]',
+            '[role="status"]',
             '[data-sonner-toast]',
             '[data-testid*="error" i]',
             '[data-testid*="toast" i]',
@@ -1448,16 +1633,35 @@ def check_flow_page_errors(driver: Any) -> tuple[str, str]:
             const txt = (el.innerText || '').trim();
             if (txt) msgs.push(txt);
         }
+        let failedCardCount = 0;
+        let failedCardSnippet = '';
+        for (const card of collectMediaCards()) {
+            const txt = (card.innerText || '').replace(/\\s+/g, ' ').trim();
+            const low = txt.toLowerCase();
+            if (/hoạt động bất thường|unusual activity|suspicious activity|lưu lượng truy cập bất thường|không tạo được video|không thể tạo|tạo thất bại|failed to generate|unable to generate|couldn't generate|could not generate|something went wrong|đã xảy ra lỗi/.test(low)) {
+                failedCardCount++;
+                if (!failedCardSnippet) failedCardSnippet = txt.slice(0, 140);
+            }
+        }
         const bodyTop = (document.body && document.body.innerText) ? document.body.innerText.slice(0, 2500) : '';
-        return { alerts: msgs, body: bodyTop };
+        return {
+            alerts: msgs,
+            body: bodyTop,
+            failedCardCount: failedCardCount,
+            failedCardSnippet: failedCardSnippet
+        };
     """
     alerts_text = ""
     body_text = ""
+    failed_card_count = 0
+    failed_card_snippet = ""
     try:
         res = driver.execute_script(script)
         if isinstance(res, dict):
             alerts_text = "\n".join(str(x) for x in (res.get("alerts") or []))
             body_text = str(res.get("body") or "")
+            failed_card_count = int(res.get("failedCardCount") or 0)
+            failed_card_snippet = str(res.get("failedCardSnippet") or "")
     except Exception:
         pass
 
@@ -1472,7 +1676,59 @@ def check_flow_page_errors(driver: Any) -> tuple[str, str]:
         return "quota", f"Tài khoản hết tín dụng / chạm giới hạn Veo: {snippet}"
     if alerts_text and is_veo_policy_error(alerts_text):
         return "policy", f"Prompt bị Google Flow từ chối / lỗi tạo: {alerts_text.strip()[:140]}"
+
+    body_low = body_text.lower()
+    explicit_body_unusual = any(
+        m in body_low
+        for m in ("hoạt động bất thường", "hành vi bất thường", "lưu lượng truy cập bất thường", "unusual activity", "suspicious activity")
+    )
+    if alerts_text and is_veo_unusual_activity_error(alerts_text):
+        return "unusual_activity", alerts_text.strip().splitlines()[0][:140]
+    if explicit_body_unusual:
+        return "unusual_activity", body_text.strip().splitlines()[0][:140]
+    if failed_card_count > int(known_failed_cards or 0):
+        return "unusual_activity", failed_card_snippet or f"Phát hiện thẻ tạo video thất bại mới ({failed_card_count})."
     return "", ""
+
+
+def recover_flow_workspace_via_f5(
+    driver: Any,
+    settings: VeoFlowSettings,
+    start_url: str = VEO_FLOW_START_URL,
+    log_cb: Callable[[str], None] | None = None,
+) -> bool:
+    """Reload (F5) Google Flow workspace, confirm session, and re-apply Flow settings."""
+    log_cb = log_cb or (lambda _m: None)
+    log_cb("🔄 Đang F5 tải lại trang Google Flow để khôi phục phiên tạo video...")
+    cur_url = str(getattr(driver, "current_url", "") or "").strip()
+    try:
+        driver.refresh()
+    except Exception:
+        driver.get(cur_url or start_url or VEO_FLOW_START_URL)
+    time.sleep(2.5)
+
+    is_ok, _email, msg = wait_for_veo_flow_login(driver, timeout=15.0)
+    if not is_ok:
+        cur_after = str(getattr(driver, "current_url", "") or "").lower()
+        if "accounts.google.com" in cur_after or "đăng nhập" in msg.lower():
+            raise VeoSessionExpiredError(msg or "Phiên Google Flow đã bị đăng xuất sau khi F5.")
+
+    if has_interactive_captcha_challenge(driver):
+        log_cb("⚠ Phát hiện thử thách xác minh CAPTCHA tương tác trên trang — dừng tự động gửi lại.")
+        return False
+
+    if not ensure_flow_project_workspace(
+        driver,
+        start_url=start_url,
+        create_new_project=False,
+        log_cb=log_cb,
+    ):
+        log_cb("⚠ Không quay lại được workspace Google Flow sau khi F5.")
+        return False
+
+    time.sleep(2.5)
+    apply_flow_settings(driver, settings, log_cb=log_cb)
+    return True
 
 
 def wait_for_flow_videos_ready(
@@ -2435,17 +2691,21 @@ class VeoFlowBatchRunnerThread(QThread):
                     for base_v in snapshot_flow_videos(driver):
                         known_video_keys |= _video_item_identifiers(base_v)
 
+                    known_failed_cards, _ = count_flow_failed_cards(driver)
+                    consecutive_unusual_f5 = 0
+                    max_unusual_f5 = max(1, int(getattr(self.settings, "max_unusual_retries", 5) or 5))
+
                     in_flight: list[dict[str, Any]] = []
 
-                    def _requeue_job(job_dict: dict[str, Any]) -> None:
+                    def _requeue_job(job_dict: dict[str, Any], max_retries: int = 2) -> None:
                         nonlocal failed_count
-                        if job_dict["saved_paths"]:
+                        if job_dict.get("saved_paths"):
                             with stats_lock:
                                 completed_count += 1
                                 rem = max(0, total_items - (completed_count + failed_count))
                                 self.stats_signal.emit(total_items, completed_count, failed_count, rem)
                             return
-                        if job_dict["retries"] < 2:
+                        if int(job_dict.get("retries") or 0) < max_retries:
                             with queue_lock:
                                 work_queue.insert(
                                     0,
@@ -2453,7 +2713,7 @@ class VeoFlowBatchRunnerThread(QThread):
                                         job_dict["prompt_id"],
                                         job_dict["prompt_text"],
                                         job_dict["image_path"],
-                                        job_dict["retries"] + 1,
+                                        int(job_dict.get("retries") or 0) + 1,
                                     ),
                                 )
                         else:
@@ -2461,6 +2721,212 @@ class VeoFlowBatchRunnerThread(QThread):
                                 failed_count += 1
                                 rem = max(0, total_items - (completed_count + failed_count))
                                 self.stats_signal.emit(total_items, completed_count, failed_count, rem)
+
+                    def _harvest_unsaved_videos(re_stamp_known: bool = False) -> bool:
+                        nonlocal completed_count, failed_count, account_done_videos, consecutive_unusual_f5
+                        all_videos = snapshot_flow_videos(driver)
+                        if re_stamp_known:
+                            for existing_v in all_videos:
+                                if known_video_keys & _video_item_identifiers(existing_v):
+                                    _mark_video_card_downloaded(driver, existing_v)
+
+                        newly_finished = [
+                            v for v in all_videos
+                            if _is_video_item_ready(v) and not (known_video_keys & _video_item_identifiers(v))
+                        ]
+                        if not newly_finished or not in_flight:
+                            return False
+
+                        max_expected_remaining = sum(
+                            max(1, j["expected_videos"] - len(j["saved_paths"]))
+                            for j in in_flight
+                        )
+                        slot_freed = False
+                        for v_item in newly_finished[:max_expected_remaining]:
+                            if self._stopped or not in_flight:
+                                break
+                            known_video_keys |= _video_item_identifiers(v_item)
+                            target_job = _pick_matching_in_flight_job(in_flight, v_item)
+                            pid = target_job["prompt_id"]
+                            v_idx = len(target_job["saved_paths"]) + 1
+                            exp_n = target_job["expected_videos"]
+                            self.worker_status_signal.emit(
+                                worker_id,
+                                f"Chuột phải tải Prompt #{pid:04d} ({v_idx}/{exp_n})...",
+                            )
+                            try:
+                                raw_dl = download_flow_video_1080p(
+                                    driver,
+                                    v_item,
+                                    temp_dl_dir,
+                                    target_resolution=self.settings.target_resolution,
+                                    timeout=float(self.settings.download_timeout or 240.0),
+                                    cancel_check=lambda: self._stopped,
+                                    log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
+                                )
+                                if v_item.get("resolved_src"):
+                                    res_src = str(v_item["resolved_src"]).strip()
+                                    known_video_keys.add(res_src)
+                                    known_video_keys.add(_normalize_media_url(res_src))
+                                dest_path = build_veo_output_path(
+                                    self.output_dir,
+                                    pid,
+                                    target_job["prompt_text"],
+                                    variant_index=v_idx,
+                                    total_variants=exp_n,
+                                )
+                                final_path, out_w, out_h, upscaled = ensure_video_1080p(
+                                    raw_dl,
+                                    dest_path,
+                                    aspect_ratio=self.settings.aspect_ratio,
+                                    ensure_1080p_ffmpeg=self.settings.ensure_1080p_ffmpeg,
+                                    ffmpeg_path=self.settings.ffmpeg_path,
+                                    ffprobe_path=self.settings.ffprobe_path,
+                                    log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
+                                )
+                                target_job["saved_paths"].append(final_path)
+                                account_done_videos += 1
+                                consecutive_unusual_f5 = 0
+                                self.account_completed_signal.emit(acc.account_id, 1)
+                                res_tag = f"{out_w}x{out_h}" + (" (FFmpeg 1080p)" if upscaled else "")
+                                self.log_signal.emit(
+                                    f"🎉 [{tag}] [Prompt #{pid:04d}]: Lưu -> {final_path.name} [{res_tag}]"
+                                )
+                                try:
+                                    raw_dl.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+
+                                if len(target_job["saved_paths"]) >= exp_n:
+                                    in_flight.remove(target_job)
+                                    slot_freed = True
+                                    with stats_lock:
+                                        completed_count += 1
+                                        rem = max(0, total_items - (completed_count + failed_count))
+                                        self.stats_signal.emit(total_items, completed_count, failed_count, rem)
+                                        pct = int((min(completed_count + failed_count, total_items) / max(1, total_items)) * 100)
+                                        self.progress_signal.emit(pct, f"Đã xong {completed_count}/{total_items} prompt")
+                            except Exception as dl_err:
+                                self.log_signal.emit(f"❌ [{tag}] [Prompt #{pid:04d}] Lỗi tải video: {dl_err}")
+                                in_flight.remove(target_job)
+                                slot_freed = True
+                                with stats_lock:
+                                    if target_job["saved_paths"]:
+                                        completed_count += 1
+                                    else:
+                                        failed_count += 1
+                                    rem = max(0, total_items - (completed_count + failed_count))
+                                    self.stats_signal.emit(total_items, completed_count, failed_count, rem)
+                        return slot_freed
+
+                    def _handle_unusual_activity_recovery(
+                        reason_msg: str,
+                        failed_submit_item: tuple[int, str, Path | None, int] | None = None,
+                    ) -> bool:
+                        nonlocal consecutive_unusual_f5, known_failed_cards
+                        retry_cap = max(2, max_unusual_f5)
+                        self.log_signal.emit(
+                            f"⚠ [{tag}]: Google Veo báo hoạt động bất thường / không tạo được video ({reason_msg})."
+                        )
+
+                        def _requeue_all_unfinished() -> None:
+                            if failed_submit_item is not None:
+                                pid_s, ptxt_s, img_s, ret_s = failed_submit_item
+                                _requeue_job(
+                                    {
+                                        "prompt_id": pid_s,
+                                        "prompt_text": ptxt_s,
+                                        "image_path": img_s,
+                                        "retries": ret_s,
+                                        "saved_paths": [],
+                                    },
+                                    max_retries=retry_cap,
+                                )
+                            for rem_job in reversed(in_flight):
+                                _requeue_job(rem_job, max_retries=retry_cap)
+                            in_flight.clear()
+
+                        if has_interactive_captcha_challenge(driver):
+                            _requeue_all_unfinished()
+                            self.account_status_signal.emit(acc.account_id, "error", "⚠ Cần xác minh CAPTCHA thủ công")
+                            self.log_signal.emit(
+                                f"🛑 [{tag}]: Xuất hiện thử thách CAPTCHA thủ công — dừng tài khoản này để chuyển việc sang tài khoản khác."
+                            )
+                            return False
+
+                        consecutive_unusual_f5 += 1
+                        if consecutive_unusual_f5 > max_unusual_f5:
+                            _requeue_all_unfinished()
+                            self.account_status_signal.emit(
+                                acc.account_id,
+                                "error",
+                                "⚠ Liên tục báo hoạt động bất thường sau nhiều lần F5",
+                            )
+                            self.log_signal.emit(
+                                f"🔄 [{tag}]: Quá {max_unusual_f5} lần F5 liên tiếp không tạo được video — chuyển prompt sang tài khoản khác!"
+                            )
+                            return False
+
+                        # Save any videos already completed before F5
+                        _harvest_unsaved_videos(re_stamp_known=False)
+
+                        if failed_submit_item is not None:
+                            pid_s, ptxt_s, img_s, ret_s = failed_submit_item
+                            _requeue_job(
+                                {
+                                    "prompt_id": pid_s,
+                                    "prompt_text": ptxt_s,
+                                    "image_path": img_s,
+                                    "retries": ret_s,
+                                    "saved_paths": [],
+                                },
+                                max_retries=retry_cap,
+                            )
+
+                        cooldown = min(15.0, 3.0 * consecutive_unusual_f5)
+                        self.worker_status_signal.emit(
+                            worker_id,
+                            f"F5 khôi phục Flow ({consecutive_unusual_f5}/{max_unusual_f5})...",
+                        )
+                        cool_end = time.monotonic() + cooldown
+                        while time.monotonic() < cool_end:
+                            if self._stopped:
+                                _requeue_all_unfinished()
+                                return False
+                            time.sleep(0.5)
+
+                        recovered = recover_flow_workspace_via_f5(
+                            driver,
+                            self.settings,
+                            start_url=start_url,
+                            log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
+                        )
+                        if not recovered:
+                            for rem_job in reversed(in_flight):
+                                _requeue_job(rem_job, max_retries=retry_cap)
+                            in_flight.clear()
+                            self.account_status_signal.emit(
+                                acc.account_id,
+                                "error",
+                                "⚠ Không khôi phục được Flow sau F5",
+                            )
+                            return False
+
+                        # Re-stamp previously saved cards and harvest any unsaved finished videos on refreshed grid
+                        _harvest_unsaved_videos(re_stamp_known=True)
+                        known_failed_cards, _ = count_flow_failed_cards(driver)
+
+                        # Any in-flight jobs no longer generating on Flow must be re-queued for resend
+                        active_gen_count = count_flow_generating_cards(driver)
+                        while len(in_flight) > active_gen_count:
+                            dropped_job = in_flight.pop()
+                            _requeue_job(dropped_job, max_retries=retry_cap)
+
+                        self.log_signal.emit(
+                            f"✔ [{tag}]: Đã F5 khôi phục Flow thành công — tiếp tục gửi lại prompt và tải video chưa lưu "
+                            f"(đang chạy: {len(in_flight)}/{pipeline_limit})."
+                        )
+                        return True
 
                     while not self._stopped:
                         while self._paused and not self._stopped:
@@ -2521,7 +2987,7 @@ class VeoFlowBatchRunnerThread(QThread):
                                     raise RuntimeError("Không bấm được nút Tạo/Gửi prompt trên Google Flow.")
                                 _wait_composer_cleared(driver, timeout=2.5)
 
-                                err_kind, err_msg = check_flow_page_errors(driver)
+                                err_kind, err_msg = check_flow_page_errors(driver, known_failed_cards=known_failed_cards)
                                 if err_kind == "queue_full":
                                     with queue_lock:
                                         work_queue.insert(0, (prompt_id, prompt_text, image_path, retries))
@@ -2536,6 +3002,16 @@ class VeoFlowBatchRunnerThread(QThread):
                                     raise VeoSessionExpiredError(err_msg)
                                 if err_kind == "policy":
                                     raise VeoPromptRejectedError(err_msg)
+                                if err_kind == "unusual_activity":
+                                    ok_rec = _handle_unusual_activity_recovery(
+                                        err_msg,
+                                        failed_submit_item=(prompt_id, prompt_text, image_path, retries),
+                                    )
+                                    if not ok_rec:
+                                        account_ended_cleanly = False
+                                        abort_account = True
+                                        break
+                                    continue
 
                                 in_flight.append({
                                     "prompt_id": prompt_id,
@@ -2588,6 +3064,11 @@ class VeoFlowBatchRunnerThread(QThread):
                         if abort_account:
                             break
                         if not in_flight:
+                            continue_check = False
+                            with queue_lock:
+                                continue_check = bool(work_queue)
+                            if continue_check and not self._stopped:
+                                continue
                             break
 
                         # Phase 2: Poll for ANY finished video, right-click download immediately, free slot -> Phase 1
@@ -2604,7 +3085,7 @@ class VeoFlowBatchRunnerThread(QThread):
                             if self._stopped:
                                 continue
 
-                            err_kind, err_msg = check_flow_page_errors(driver)
+                            err_kind, err_msg = check_flow_page_errors(driver, known_failed_cards=known_failed_cards)
                             if err_kind in ("quota", "session"):
                                 for rem_job in reversed(in_flight):
                                     _requeue_job(rem_job)
@@ -2619,91 +3100,16 @@ class VeoFlowBatchRunnerThread(QThread):
                                 break
                             if err_kind == "policy":
                                 self.log_signal.emit(f"⚠ [{tag}]: {err_msg}")
+                            if err_kind == "unusual_activity":
+                                ok_rec = _handle_unusual_activity_recovery(err_msg, failed_submit_item=None)
+                                if not ok_rec:
+                                    account_ended_cleanly = False
+                                    abort_account = True
+                                break
 
-                            all_videos = snapshot_flow_videos(driver)
-                            newly_finished = [
-                                v for v in all_videos
-                                if _is_video_item_ready(v) and not (known_video_keys & _video_item_identifiers(v))
-                            ]
-
-                            if newly_finished:
-                                slot_freed = False
-                                for v_item in newly_finished:
-                                    if self._stopped or not in_flight:
-                                        break
-                                    known_video_keys |= _video_item_identifiers(v_item)
-                                    target_job = _pick_matching_in_flight_job(in_flight, v_item)
-                                    pid = target_job["prompt_id"]
-                                    v_idx = len(target_job["saved_paths"]) + 1
-                                    exp_n = target_job["expected_videos"]
-                                    self.worker_status_signal.emit(
-                                        worker_id,
-                                        f"Chuột phải tải Prompt #{pid:04d} ({v_idx}/{exp_n})...",
-                                    )
-                                    try:
-                                        raw_dl = download_flow_video_1080p(
-                                            driver,
-                                            v_item,
-                                            temp_dl_dir,
-                                            target_resolution=self.settings.target_resolution,
-                                            timeout=float(self.settings.download_timeout or 240.0),
-                                            cancel_check=lambda: self._stopped,
-                                            log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
-                                        )
-                                        if v_item.get("resolved_src"):
-                                            known_video_keys.add(str(v_item["resolved_src"]).strip())
-                                        dest_path = build_veo_output_path(
-                                            self.output_dir,
-                                            pid,
-                                            target_job["prompt_text"],
-                                            variant_index=v_idx,
-                                            total_variants=exp_n,
-                                        )
-                                        final_path, out_w, out_h, upscaled = ensure_video_1080p(
-                                            raw_dl,
-                                            dest_path,
-                                            aspect_ratio=self.settings.aspect_ratio,
-                                            ensure_1080p_ffmpeg=self.settings.ensure_1080p_ffmpeg,
-                                            ffmpeg_path=self.settings.ffmpeg_path,
-                                            ffprobe_path=self.settings.ffprobe_path,
-                                            log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
-                                        )
-                                        target_job["saved_paths"].append(final_path)
-                                        account_done_videos += 1
-                                        self.account_completed_signal.emit(acc.account_id, 1)
-                                        res_tag = f"{out_w}x{out_h}" + (" (FFmpeg 1080p)" if upscaled else "")
-                                        self.log_signal.emit(
-                                            f"🎉 [{tag}] [Prompt #{pid:04d}]: Lưu -> {final_path.name} [{res_tag}]"
-                                        )
-                                        try:
-                                            raw_dl.unlink(missing_ok=True)
-                                        except OSError:
-                                            pass
-
-                                        if len(target_job["saved_paths"]) >= exp_n:
-                                            in_flight.remove(target_job)
-                                            slot_freed = True
-                                            with stats_lock:
-                                                completed_count += 1
-                                                rem = max(0, total_items - (completed_count + failed_count))
-                                                self.stats_signal.emit(total_items, completed_count, failed_count, rem)
-                                                pct = int((min(completed_count + failed_count, total_items) / max(1, total_items)) * 100)
-                                                self.progress_signal.emit(pct, f"Đã xong {completed_count}/{total_items} prompt")
-                                    except Exception as dl_err:
-                                        self.log_signal.emit(f"❌ [{tag}] [Prompt #{pid:04d}] Lỗi tải video: {dl_err}")
-                                        in_flight.remove(target_job)
-                                        slot_freed = True
-                                        with stats_lock:
-                                            if target_job["saved_paths"]:
-                                                completed_count += 1
-                                            else:
-                                                failed_count += 1
-                                            rem = max(0, total_items - (completed_count + failed_count))
-                                            self.stats_signal.emit(total_items, completed_count, failed_count, rem)
-
-                                if slot_freed:
-                                    # Immediately top up the freed pipeline slot with next prompt!
-                                    break
+                            if _harvest_unsaved_videos(re_stamp_known=False):
+                                # Immediately top up the freed pipeline slot with next prompt!
+                                break
 
                             if in_flight and (time.monotonic() - in_flight[0]["submitted_at"] >= gen_timeout):
                                 expired_job = in_flight.pop(0)
