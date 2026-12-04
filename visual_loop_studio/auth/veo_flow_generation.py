@@ -284,64 +284,171 @@ def _composer_visible(driver: Any) -> bool:
         return False
 
 
+def _has_new_project_button(driver: Any) -> bool:
+    """Return True if Google Flow dashboard's 'Dự án mới' / 'New project' button is visible."""
+    script = """
+        const stripIcons = (el) => {
+            try {
+                const clone = el.cloneNode(true);
+                clone.querySelectorAll('mat-icon, .mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded, .google-symbols, svg').forEach(n => n.remove());
+                return (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+            } catch (e) {
+                return (el.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+            }
+        };
+        const isVis = (el) => {
+            if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const exactBtns = Array.from(document.querySelectorAll('button.new-project-button, button[mat-fab].new-project-button'));
+        if (exactBtns.some(isVis)) return true;
+        const els = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(el => !el.closest('aside, nav') && isVis(el));
+        return els.some(el => {
+            const t = stripIcons(el);
+            const aria = (el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+            return (
+                t === 'dự án mới' || aria === 'dự án mới' ||
+                t === 'new project' || aria === 'new project' ||
+                t === 'tạo dự án mới' || aria === 'tạo dự án mới'
+            );
+        });
+    """
+    try:
+        return bool(driver.execute_script(script))
+    except Exception:
+        return False
+
+
 def ensure_flow_project_workspace(
     driver: Any,
     start_url: str = VEO_FLOW_START_URL,
     log_cb: Callable[[str], None] | None = None,
+    *,
+    create_new_project: bool = False,
 ) -> bool:
     """Ensure the browser is inside an active Google Flow project workspace with composer visible."""
     log_cb = log_cb or (lambda _m: None)
     cur_url = str(getattr(driver, "current_url", "") or "")
     if not is_veo_flow_host(cur_url):
         driver.get(start_url or VEO_FLOW_START_URL)
-        time.sleep(3.0)
+        time.sleep(2.5)
+        cur_url = str(getattr(driver, "current_url", "") or "")
 
     dismiss_flow_popups(driver)
-    if _composer_visible(driver):
+    in_project_url = "/project/" in cur_url.lower()
+    has_new_btn = _has_new_project_button(driver)
+
+    if not create_new_project and not has_new_btn and _composer_visible(driver):
         return True
 
-    # Try clicking "Dự án mới" / "New project" / "Create with Flow" if on Flow landing page
+    if create_new_project and not has_new_btn and not (in_project_url and _composer_visible(driver)):
+        hyd_deadline = time.monotonic() + 8.0
+        while time.monotonic() < hyd_deadline:
+            has_new_btn = _has_new_project_button(driver)
+            cur_url = str(getattr(driver, "current_url", "") or "")
+            in_project_url = "/project/" in cur_url.lower()
+            if has_new_btn or (in_project_url and _composer_visible(driver)):
+                break
+            time.sleep(0.5)
+
     click_project_script = """
-        const targets = ['tạo dự án', 'dự án mới', 'new project', 'create with flow', 'tạo bằng flow', 'start creating'];
-        const els = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(el => {
+        const stripIcons = (el) => {
+            try {
+                const clone = el.cloneNode(true);
+                clone.querySelectorAll('mat-icon, .mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded, .google-symbols, svg').forEach(n => n.remove());
+                return (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim();
+            } catch (e) {
+                return (el.innerText || '').replace(/\\s+/g, ' ').trim();
+            }
+        };
+        const isVis = (el) => {
+            if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
             const r = el.getBoundingClientRect();
             return r.width > 0 && r.height > 0;
-        });
-        for (const el of els) {
-            const txt = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).trim().toLowerCase();
-            if (targets.some(t => txt.includes(t))) {
-                el.scrollIntoView({block: 'center'});
-                el.click();
-                return txt;
+        };
+        const doClick = (el, label) => {
+            el.scrollIntoView({block: 'center'});
+            try { el.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true})); } catch (e) {}
+            try { el.dispatchEvent(new MouseEvent('mousedown', {bubbles: true})); } catch (e) {}
+            try { el.dispatchEvent(new MouseEvent('mouseup', {bubbles: true})); } catch (e) {}
+            el.click();
+            return label || 'Dự án mới';
+        };
+        const primaryBtns = Array.from(document.querySelectorAll('button.new-project-button, button[mat-fab].new-project-button')).filter(isVis);
+        if (primaryBtns.length) {
+            return doClick(primaryBtns[0], stripIcons(primaryBtns[0]) || 'Dự án mới');
+        }
+        const targets = ['dự án mới', 'new project', 'tạo dự án mới', 'tạo dự án', 'create with flow', 'tạo bằng flow', 'start creating'];
+        const els = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(el => !el.closest('aside, nav') && isVis(el));
+        for (const t of targets) {
+            const found = els.find(el => {
+                const clean = stripIcons(el).toLowerCase();
+                const aria = (el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                return clean.includes(t) || aria.includes(t);
+            });
+            if (found) {
+                return doClick(found, stripIcons(found) || found.getAttribute('aria-label') || t);
             }
         }
         return '';
     """
-    try:
-        clicked_label = driver.execute_script(click_project_script)
-        if clicked_label:
-            log_cb(f"📂 Đã mở workspace Flow qua nút '{clicked_label}'.")
-    except Exception:
-        pass
+
+    def _try_click_new_project() -> str:
+        try:
+            lbl = str(driver.execute_script(click_project_script) or "")
+            if lbl:
+                return lbl
+        except Exception:
+            pass
+        try:
+            from selenium.webdriver.common.by import By
+
+            for elem in driver.find_elements(By.CSS_SELECTOR, "button.new-project-button"):
+                if elem.is_displayed() and elem.is_enabled():
+                    elem.click()
+                    return "Dự án mới"
+        except Exception:
+            pass
+        return ""
+
+    clicked_new_project = False
+    clicked_label = _try_click_new_project()
+    if clicked_label:
+        clicked_new_project = True
+        log_cb(f"📂 Đã bấm nút '{clicked_label}' để tạo dự án mới.")
 
     deadline = time.monotonic() + 25.0
     while time.monotonic() < deadline:
         dismiss_flow_popups(driver)
-        if _composer_visible(driver):
-            return True
         if "accounts.google.com" in str(getattr(driver, "current_url", "") or "").lower():
             raise VeoSessionExpiredError("Phiên Google đã chuyển hướng về trang đăng nhập.")
-        time.sleep(1.0)
-    return _composer_visible(driver)
+        if not clicked_new_project and _has_new_project_button(driver):
+            lbl2 = _try_click_new_project()
+            if lbl2:
+                clicked_new_project = True
+                log_cb(f"📂 Đã bấm nút '{lbl2}' để tạo dự án mới.")
+        if not _has_new_project_button(driver) and _composer_visible(driver):
+            time.sleep(1.2)
+            return True
+        time.sleep(0.8)
+    return (not _has_new_project_button(driver)) and _composer_visible(driver)
 
 
-def _open_settings_popover(driver: Any) -> bool:
-    """Click the Flow composer settings pill/button to reveal Video/Mode/Aspect/Model/Duration/Count."""
+def _is_settings_popover_open(driver: Any) -> bool:
+    """Return True if Google Flow's composer settings overlay (.settings-content) is open."""
     check_open_js = """
-        const btns = Array.from(document.querySelectorAll('button, [role="button"], [role="tab"]')).filter(el => {
+        const isVis = (el) => {
+            if (!el) return false;
             const r = el.getBoundingClientRect();
             return r.width > 0 && r.height > 0;
-        });
+        };
+        const panel = Array.from(document.querySelectorAll('div.settings-content, .settings-content')).find(isVis);
+        if (panel && panel.querySelector('flow-toggles, mat-button-toggle, button.mat-button-toggle-button, button[aria-label="Chọn nhóm mô hình"]')) {
+            return true;
+        }
+        const btns = Array.from(document.querySelectorAll('button[role="radio"], button, [role="tab"]'))
+            .filter(el => !el.closest('aside, nav') && isVis(el));
         const texts = btns.map(b => (b.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase());
         return (
             texts.some(t => /(^|\\s)16:9(\\s|$)/.test(t) || /(^|\\s)9:16(\\s|$)/.test(t)) &&
@@ -349,49 +456,201 @@ def _open_settings_popover(driver: Any) -> bool:
         );
     """
     try:
-        if driver.execute_script(check_open_js):
-            return True
+        return bool(driver.execute_script(check_open_js))
     except Exception:
-        pass
+        return False
+
+
+def _open_settings_popover(driver: Any) -> bool:
+    """Click the Flow composer settings pill/button to reveal .settings-content."""
+    if _is_settings_popover_open(driver):
+        return True
 
     open_js = """
-        const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(el => {
-            if (el.closest('aside, nav')) return false;
+        const stripIcons = (el) => {
+            try {
+                const clone = el.cloneNode(true);
+                clone.querySelectorAll('mat-icon, .mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded, .google-symbols, svg').forEach(n => n.remove());
+                return (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+            } catch (e) {
+                return (el.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+            }
+        };
+        const isVis = (el) => {
+            if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
             const r = el.getBoundingClientRect();
             return r.width > 0 && r.height > 0;
+        };
+        const isRejectedComposerBtn = (b, txt, aria) => {
+            const combined = (txt + ' ' + aria).trim();
+            if (/\\b(add|attach|upload|tải lên|mute|volume|sound|âm thanh|mic|arrow_forward|send|submit|gửi)\\b/.test(combined)) return true;
+            if (txt === '+' || txt === 'tạo' || aria === 'tạo') return true;
+            return false;
+        };
+        const isSummaryText = (txt) => (
+            (txt.includes('video') || txt.includes('hình ảnh') || txt.includes('image') || txt.includes('veo') || txt.includes('imagen') || txt.includes('nano')) &&
+            (txt.includes('720p') || txt.includes('1080p') || txt.includes('giây') || txt.includes('sec') || txt.includes('16:9') || txt.includes('9:16') || /\\bx[1-4]\\b/.test(txt) || txt.includes('·'))
+        );
+
+        const isSidebar = el => !!el.closest('aside, nav, header');
+        const cands = Array.from(document.querySelectorAll('textarea, [contenteditable="true"][role="textbox"], [contenteditable="true"]'))
+            .filter(el => {
+                if (isSidebar(el)) return false;
+                const ph = ((el.getAttribute('placeholder') || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+                if (ph.includes('search') || ph.includes('tìm kiếm')) return false;
+                return isVis(el);
+            });
+        const composer = cands[cands.length - 1];
+        if (composer) {
+            let parent = composer.parentElement;
+            for (let depth = 0; depth < 6 && parent && !['BODY', 'MAIN', 'HEADER', 'NAV', 'ASIDE'].includes(parent.tagName); depth++) {
+                const btns = Array.from(parent.querySelectorAll('button, [role="button"]')).filter(b => {
+                    if (isSidebar(b) || !isVis(b)) return false;
+                    const t = stripIcons(b);
+                    const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+                    return !isRejectedComposerBtn(b, t, aria);
+                });
+                const p1 = btns.find(b => isSummaryText(stripIcons(b)));
+                if (p1) {
+                    p1.scrollIntoView({block: 'center'});
+                    p1.click();
+                    return true;
+                }
+                const p2 = btns.find(b => {
+                    const hasPopup = b.getAttribute('aria-haspopup');
+                    return hasPopup === 'menu' || hasPopup === 'dialog' || b.classList.contains('mat-mdc-menu-trigger');
+                });
+                if (p2) {
+                    p2.scrollIntoView({block: 'center'});
+                    p2.click();
+                    return true;
+                }
+                parent = parent.parentElement;
+            }
+        }
+
+        // Strict fallback: bottom half of viewport ONLY (never header gear icons)
+        const vh = window.innerHeight || 900;
+        const bottomBtns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(b => {
+            if (isSidebar(b) || !isVis(b)) return false;
+            const r = b.getBoundingClientRect();
+            return r.top > vh * 0.50;
         });
-        // Prefer the composer summary pill (e.g. "Video · 720p · 8 giây · x4") near the bottom
-        const pill = btns.find(b => {
-            const txt = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')).toLowerCase();
-            return (
-                (txt.includes('video') || txt.includes('hình ảnh') || txt.includes('image')) &&
-                (txt.includes('veo') || txt.includes('720p') || txt.includes('1080p') || txt.includes('giây') || txt.includes('sec') || /\\b[468]s\\b/.test(txt) || /x[1-4]\\b/.test(txt))
-            ) || (txt.includes('tune') || txt.includes('settings') || txt.includes('cài đặt'));
+        const fb = bottomBtns.find(b => {
+            const t = stripIcons(b);
+            return /(video|hình ảnh|image|veo|imagen|nano)/.test(t) && /(720p|1080p|giây|sec|16:9|9:16|\\bx[1-4]\\b|·)/.test(t);
         });
-        if (pill) {
-            pill.scrollIntoView({block: 'center'});
-            pill.click();
+        if (fb) {
+            fb.scrollIntoView({block: 'center'});
+            fb.click();
             return true;
         }
         return false;
     """
+    for _attempt in range(3):
+        try:
+            if driver.execute_script(open_js):
+                wait_deadline = time.monotonic() + 2.5
+                while time.monotonic() < wait_deadline:
+                    if _is_settings_popover_open(driver):
+                        return True
+                    time.sleep(0.25)
+        except Exception:
+            pass
+        time.sleep(0.8)
+    return _is_settings_popover_open(driver)
+
+
+def _click_settings_toggle(
+    driver: Any,
+    group_aria_labels: tuple[str, ...],
+    option_labels: tuple[str, ...],
+) -> str:
+    """Click an option button inside Google Flow's Angular `<flow-toggles>` inside `.settings-content`."""
+    script = """
+        const groupTargets = arguments[0].map(s => s.toLowerCase().trim());
+        const optTargets = arguments[1].map(s => s.toLowerCase().trim());
+        const isVis = (el) => {
+            if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const getBtnLabel = (btn) => {
+            const toggleTxt = btn.querySelector('.toggle-text');
+            if (toggleTxt) {
+                return (toggleTxt.innerText || toggleTxt.textContent || '').replace(/\\s+/g, ' ').trim();
+            }
+            try {
+                const clone = btn.cloneNode(true);
+                clone.querySelectorAll('mat-icon, .mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded, .google-symbols, svg').forEach(n => n.remove());
+                return (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim();
+            } catch (e) {
+                return (btn.innerText || '').replace(/\\s+/g, ' ').trim();
+            }
+        };
+        const isChecked = (btn) => {
+            if (btn.getAttribute('aria-checked') === 'true') return true;
+            const host = btn.closest('mat-button-toggle');
+            return Boolean(host && host.classList.contains('mat-button-toggle-checked'));
+        };
+
+        const root = Array.from(document.querySelectorAll('.settings-content')).find(isVis) || document;
+        let candidates = [];
+        const groups = Array.from(root.querySelectorAll('flow-toggles'));
+        for (const g of groups) {
+            const gAria = (g.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+            if (gAria && groupTargets.some(gt => gAria === gt || gAria.includes(gt))) {
+                candidates = Array.from(g.querySelectorAll('button.mat-button-toggle-button, button[role="radio"]')).filter(isVis);
+                if (candidates.length) break;
+            }
+        }
+        if (!candidates.length) {
+            candidates = Array.from(root.querySelectorAll('button.mat-button-toggle-button, button[role="radio"]')).filter(isVis);
+        }
+
+        let chosen = null;
+        let chosenLabel = '';
+        for (const ot of optTargets) {
+            chosen = candidates.find(b => getBtnLabel(b).toLowerCase() === ot);
+            if (chosen) {
+                chosenLabel = getBtnLabel(chosen);
+                break;
+            }
+        }
+        if (!chosen) {
+            for (const ot of optTargets) {
+                chosen = candidates.find(b => {
+                    const lbl = getBtnLabel(b).toLowerCase();
+                    return lbl.includes(ot) && lbl.length <= ot.length + 12;
+                });
+                if (chosen) {
+                    chosenLabel = getBtnLabel(chosen);
+                    break;
+                }
+            }
+        }
+        if (!chosen) return '';
+        if (!isChecked(chosen)) {
+            chosen.scrollIntoView({block: 'center'});
+            chosen.click();
+        }
+        return chosenLabel;
+    """
     try:
-        if driver.execute_script(open_js):
-            time.sleep(0.5)
-            return bool(driver.execute_script(check_open_js))
+        res = driver.execute_script(script, list(group_aria_labels), list(option_labels))
+        return str(res or "")
     except Exception:
-        pass
-    return False
+        return ""
 
 
 def _click_exact_option(driver: Any, labels: tuple[str, ...]) -> str:
-    """Click the first visible button/tab matching any exact or clean text label inside the popover."""
+    """Click the first visible button/tab matching any exact or clean text label inside a menu/popover."""
     script = """
         const targets = arguments[0].map(s => s.toLowerCase().trim());
         const cleanLabel = (el) => {
             try {
                 const clone = el.cloneNode(true);
-                clone.querySelectorAll('.material-icons, .material-symbols-outlined, .material-symbols-rounded, .google-symbols, svg').forEach(n => n.remove());
+                clone.querySelectorAll('mat-icon, .mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded, .google-symbols, svg').forEach(n => n.remove());
                 return (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
             } catch (e) {
                 return (el.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
@@ -442,24 +701,39 @@ def _click_exact_option(driver: Any, labels: tuple[str, ...]) -> str:
 
 
 def _select_flow_model(driver: Any, desired_model: str) -> str:
-    """Open the model selector inside Flow's settings popover and choose the best matching Veo model."""
-    open_combo_js = """
-        const triggers = Array.from(document.querySelectorAll('[role="combobox"], button, [role="button"]')).filter(el => {
-            if (el.closest('aside, nav')) return false;
+    """Inspect/open the model selector inside Flow's settings popover and choose the best matching Veo model."""
+    inspect_combo_js = """
+        const isVis = (el) => {
+            if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
             const r = el.getBoundingClientRect();
-            return r.width > 40 && r.height > 20;
-        });
-        const modelBtn = triggers.find(el => {
-            const txt = (el.innerText || '').trim().toLowerCase();
-            return txt.includes('veo ') && !txt.includes('giây') && !/\\bx[1-4]\\b/.test(txt);
-        });
+            return r.width > 0 && r.height > 0;
+        };
+        const stripIcons = (el) => {
+            try {
+                const clone = el.cloneNode(true);
+                clone.querySelectorAll('mat-icon, .mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded, .google-symbols, svg').forEach(n => n.remove());
+                return (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim();
+            } catch (e) {
+                return (el.innerText || '').replace(/\\s+/g, ' ').trim();
+            }
+        };
+        const root = Array.from(document.querySelectorAll('.settings-content')).find(isVis) || document;
+        let modelBtn = root.querySelector('button[aria-label="Chọn nhóm mô hình"], button[aria-label*="mô hình" i], button[aria-label*="model" i]');
+        if (!isVis(modelBtn)) {
+            const triggers = Array.from(root.querySelectorAll('button.mat-mdc-menu-trigger, button[aria-haspopup="menu"], [role="combobox"], button, [role="button"]'))
+                .filter(el => !el.closest('aside, nav') && isVis(el));
+            modelBtn = triggers.find(el => {
+                if (el.querySelector('.model-select-trigger-content')) return true;
+                const txt = stripIcons(el).toLowerCase();
+                return (txt.includes('veo ') || txt.includes('imagen') || txt.includes('nano')) && !txt.includes('giây') && !/\\bx[1-4]\\b/.test(txt);
+            }) || null;
+        }
         if (!modelBtn) return '';
-        const currentTxt = (modelBtn.innerText || '').replace(/\\s+/g, ' ').trim();
-        modelBtn.click();
-        return currentTxt;
+        const span = modelBtn.querySelector('.model-select-trigger-content');
+        return stripIcons(span || modelBtn);
     """
     try:
-        current_label = str(driver.execute_script(open_combo_js) or "")
+        current_label = str(driver.execute_script(inspect_combo_js) or "")
     except Exception:
         return ""
 
@@ -467,25 +741,66 @@ def _select_flow_model(driver: Any, desired_model: str) -> str:
         return ""
 
     if match_model_option_score(current_label, desired_model) >= 950:
-        # Close dropdown again without changing
-        try:
-            from selenium.webdriver.common.keys import Keys
-            driver.switch_to.active_element.send_keys(Keys.ESCAPE)
-        except Exception:
-            pass
         return current_label
 
-    time.sleep(0.4)
+    open_combo_js = """
+        const isVis = (el) => {
+            if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const stripIcons = (el) => {
+            try {
+                const clone = el.cloneNode(true);
+                clone.querySelectorAll('mat-icon, .mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded, .google-symbols, svg').forEach(n => n.remove());
+                return (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim();
+            } catch (e) {
+                return (el.innerText || '').replace(/\\s+/g, ' ').trim();
+            }
+        };
+        const root = Array.from(document.querySelectorAll('.settings-content')).find(isVis) || document;
+        let modelBtn = root.querySelector('button[aria-label="Chọn nhóm mô hình"], button[aria-label*="mô hình" i], button[aria-label*="model" i]');
+        if (!isVis(modelBtn)) {
+            const triggers = Array.from(root.querySelectorAll('button.mat-mdc-menu-trigger, button[aria-haspopup="menu"], [role="combobox"], button, [role="button"]'))
+                .filter(el => !el.closest('aside, nav') && isVis(el));
+            modelBtn = triggers.find(el => {
+                if (el.querySelector('.model-select-trigger-content')) return true;
+                const txt = stripIcons(el).toLowerCase();
+                return (txt.includes('veo ') || txt.includes('imagen') || txt.includes('nano')) && !txt.includes('giây') && !/\\bx[1-4]\\b/.test(txt);
+            }) || null;
+        }
+        if (!modelBtn) return false;
+        modelBtn.scrollIntoView({block: 'center'});
+        modelBtn.click();
+        return true;
+    """
+    try:
+        if not driver.execute_script(open_combo_js):
+            return current_label
+    except Exception:
+        return current_label
+
+    time.sleep(0.45)
 
     collect_opts_js = """
-        const opts = Array.from(document.querySelectorAll('[role="option"], [role="menuitem"], [role="listbox"] li, [role="listbox"] button, div[role="menu"] button'))
-            .filter(el => {
-                const r = el.getBoundingClientRect();
-                return r.width > 0 && r.height > 0;
-            });
+        const stripIcons = (el) => {
+            try {
+                const clone = el.cloneNode(true);
+                clone.querySelectorAll('mat-icon, .mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded, .google-symbols, svg').forEach(n => n.remove());
+                return (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim();
+            } catch (e) {
+                return (el.innerText || '').replace(/\\s+/g, ' ').trim();
+            }
+        };
+        const opts = Array.from(document.querySelectorAll(
+            '.cdk-overlay-container .mat-mdc-menu-panel button[role="menuitem"], .cdk-overlay-container [role="menuitem"], [role="option"], [role="listbox"] li, div[role="menu"] button'
+        )).filter(el => {
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && !el.disabled;
+        });
         return opts.map((el, idx) => ({
             idx: idx,
-            text: (el.innerText || '').replace(/\\s+/g, ' ').trim()
+            text: stripIcons(el)
         }));
     """
     try:
@@ -509,11 +824,12 @@ def _select_flow_model(driver: Any, desired_model: str) -> str:
     if best_idx >= 0 and best_score >= 120:
         click_opt_js = """
             const targetIdx = arguments[0];
-            const opts = Array.from(document.querySelectorAll('[role="option"], [role="menuitem"], [role="listbox"] li, [role="listbox"] button, div[role="menu"] button'))
-                .filter(el => {
-                    const r = el.getBoundingClientRect();
-                    return r.width > 0 && r.height > 0;
-                });
+            const opts = Array.from(document.querySelectorAll(
+                '.cdk-overlay-container .mat-mdc-menu-panel button[role="menuitem"], .cdk-overlay-container [role="menuitem"], [role="option"], [role="listbox"] li, div[role="menu"] button'
+            )).filter(el => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0 && !el.disabled;
+            });
             if (opts[targetIdx]) {
                 opts[targetIdx].scrollIntoView({block: 'center'});
                 opts[targetIdx].click();
@@ -523,11 +839,19 @@ def _select_flow_model(driver: Any, desired_model: str) -> str:
         """
         try:
             driver.execute_script(click_opt_js, best_idx)
-            time.sleep(0.3)
+            time.sleep(0.35)
             return best_text
         except Exception:
             pass
 
+    # If nothing matched, close only the submenu without closing .settings-content
+    try:
+        driver.execute_script("""
+            const btn = document.querySelector('button[aria-label="Chọn nhóm mô hình"][aria-expanded="true"], button.mat-mdc-menu-trigger[aria-expanded="true"]');
+            if (btn) btn.click();
+        """)
+    except Exception:
+        pass
     return current_label
 
 
@@ -544,59 +868,93 @@ def apply_flow_settings(
         log_cb("⚠ Không mở được menu cài đặt composer Flow, giữ nguyên thiết lập hiện tại.")
         return applied
 
-    # 1. Video tab
-    if _click_exact_option(driver, ("video",)):
-        applied["type"] = "Video"
-        time.sleep(0.2)
+    # 1. Chế độ: Video tab
+    res = _click_settings_toggle(driver, ("chế độ", "mode"), ("video",))
+    if res:
+        applied["type"] = res
+        time.sleep(0.45)
 
-    # 2. Sub-mode: Thành phần (Ingredients) or Khung hình (Frames)
+    # 2. Loại video: Thành phần (Ingredients) or Khung hình (Frames)
     mode_norm = str(settings.mode or "ingredients").lower()
     if mode_norm == "frames":
-        res = _click_exact_option(driver, ("khung hình", "frames", "frame"))
+        res = _click_settings_toggle(driver, ("loại video", "video type"), ("khung hình", "frames", "frame"))
     else:
-        res = _click_exact_option(driver, ("thành phần", "ingredients", "elements"))
+        res = _click_settings_toggle(driver, ("loại video", "video type"), ("thành phần", "ingredients", "elements"))
     if res:
         applied["mode"] = res
-        time.sleep(0.2)
+        time.sleep(0.3)
 
-    # 3. Aspect ratio
+    # 3. Tỷ lệ khung hình: 16:9 / 9:16
     ratio = str(settings.aspect_ratio or "16:9").strip()
     if ratio in ("16:9", "9:16", "1:1"):
-        res = _click_exact_option(driver, (ratio,))
+        res = _click_settings_toggle(driver, ("tỷ lệ khung hình", "aspect ratio"), (ratio,))
         if res:
             applied["aspect_ratio"] = res
-            time.sleep(0.2)
+            time.sleep(0.25)
 
     # 4. Model selection
     if settings.model:
         chosen_model = _select_flow_model(driver, settings.model)
         if chosen_model:
             applied["model"] = chosen_model
+        if not _is_settings_popover_open(driver):
+            _open_settings_popover(driver)
 
-    # 5. Duration ("4 giây" / "6 giây" / "8 giây" or 4s/6s/8s)
+    # 5. Thời lượng video: "4 giây" / "6 giây" / "8 giây"
     dur_digits = re.search(r"(\d+)", str(settings.duration or "8"))
     sec = dur_digits.group(1) if dur_digits else "8"
-    res = _click_exact_option(driver, (f"{sec} giây", f"{sec}s", f"{sec} sec"))
+    res = _click_settings_toggle(
+        driver,
+        ("thời lượng video", "video duration", "duration"),
+        (f"{sec} giây", f"{sec}s", f"{sec} sec"),
+    )
     if res:
         applied["duration"] = res
-        time.sleep(0.2)
+        time.sleep(0.25)
 
-    # 6. Output count (x1..x4)
+    # 6. Số lượng kết quả đầu ra: x1..x4
     cnt = max(1, min(4, int(settings.outputs_per_prompt or 1)))
-    res = _click_exact_option(driver, (f"x{cnt}",))
+    res = _click_settings_toggle(
+        driver,
+        ("số lượng kết quả đầu ra", "number of outputs", "outputs"),
+        (f"x{cnt}",),
+    )
     if res:
         applied["outputs_per_prompt"] = f"x{cnt}"
-        time.sleep(0.2)
+        time.sleep(0.25)
 
-    # Close settings popover by focusing prompt composer (safe click away)
+    # Close .settings-content cleanly before submitting prompts
     try:
         driver.execute_script("""
-            const ta = document.querySelector('textarea, [contenteditable="true"][role="textbox"], [contenteditable="true"]');
-            if (ta) { ta.focus(); }
+            const backdrop = document.querySelector('.cdk-overlay-backdrop.cdk-overlay-backdrop-showing');
+            if (backdrop) {
+                backdrop.click();
+            } else {
+                const ta = Array.from(document.querySelectorAll('textarea, [contenteditable="true"][role="textbox"], [contenteditable="true"]'))
+                    .find(el => !el.closest('aside, nav, header') && el.getBoundingClientRect().width > 60);
+                if (ta) {
+                    ta.click();
+                    ta.focus();
+                }
+            }
         """)
+        if _is_settings_popover_open(driver):
+            driver.execute_script("""
+                const isVis = (el) => {
+                    if (!el || el.disabled) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+                const pill = Array.from(document.querySelectorAll('button, [role="button"]')).find(b => {
+                    if (b.closest('aside, nav, header, .settings-content') || !isVis(b)) return false;
+                    const t = (b.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                    return /(video|hình ảnh|image|veo|imagen|nano)/.test(t) && /(720p|1080p|giây|sec|\\bx[1-4]\\b|·)/.test(t);
+                });
+                if (pill) pill.click();
+            """)
     except Exception:
         pass
-    time.sleep(0.25)
+    time.sleep(0.3)
     log_cb(f"⚙ Đã áp dụng cấu hình Flow: {applied}")
     return applied
 
@@ -1440,16 +1798,26 @@ class VeoFlowBatchRunnerThread(QThread):
                         raise VeoSessionExpiredError(status_msg or "Chưa đăng nhập Google Flow.")
 
                     self.log_signal.emit(f"✔ [{tag}]: Đăng nhập thành công ({acc.email or 'Google Account'}).")
-                    ensure_flow_project_workspace(
+                    if not ensure_flow_project_workspace(
                         driver,
                         start_url=start_url,
+                        create_new_project=True,
                         log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
-                    )
-                    apply_flow_settings(
+                    ):
+                        raise RuntimeError("Không mở được Dự án mới trên Google Flow.")
+                    applied_cfg = apply_flow_settings(
                         driver,
                         self.settings,
                         log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
                     )
+                    if not applied_cfg:
+                        self.log_signal.emit(f"⚠ [{tag}]: Chưa xác nhận được bảng cài đặt Flow, thử lại 1 lần...")
+                        time.sleep(1.5)
+                        apply_flow_settings(
+                            driver,
+                            self.settings,
+                            log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
+                        )
 
                     while not self._stopped:
                         while self._paused and not self._stopped:
@@ -1471,12 +1839,20 @@ class VeoFlowBatchRunnerThread(QThread):
                         self.log_signal.emit(f"📝 [{tag}] [Prompt #{prompt_id:04d}]: {final_prompt[:90]}")
 
                         try:
+                            was_on_dashboard = _has_new_project_button(driver)
                             if not ensure_flow_project_workspace(
                                 driver,
                                 start_url=start_url,
+                                create_new_project=False,
                                 log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
                             ):
                                 raise RuntimeError("Không tìm thấy khung nhập prompt trên Google Flow.")
+                            if was_on_dashboard:
+                                apply_flow_settings(
+                                    driver,
+                                    self.settings,
+                                    log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
+                                )
 
                             baseline_videos = snapshot_flow_videos(driver)
                             baseline_keys = {str(v.get("key") or "") for v in baseline_videos if v.get("key")}

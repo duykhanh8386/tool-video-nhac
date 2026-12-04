@@ -32,9 +32,12 @@ from auth.veo_flow_auth import (
 from auth.veo_flow_generation import (
     VeoFlowSettings,
     VeoQuotaExceededError,
+    _select_flow_model,
+    apply_flow_settings,
     build_veo_output_path,
     compose_veo_prompt,
     download_flow_video_1080p,
+    ensure_flow_project_workspace,
     ensure_video_1080p,
     is_veo_policy_error,
     is_veo_quota_exhausted,
@@ -381,6 +384,97 @@ class TestVeoFlowMockedSelenium(unittest.TestCase):
             )
             self.assertEqual(downloaded.name, "veo_flow_output_1080p.mp4")
             self.assertGreater(downloaded.stat().st_size, 10240)
+
+    def test_ensure_workspace_clicks_new_project_button_when_create_new_project(self) -> None:
+        mock_driver = MagicMock()
+        mock_driver.current_url = "https://flow.google.com/"
+        state = {"clicked_new": False}
+
+        def fake_exec(script, *args):
+            if "button.new-project-button" in script and "doClick" in script:
+                state["clicked_new"] = True
+                return "Dự án mới"
+            if "button.new-project-button" in script:
+                return not state["clicked_new"]
+            if "placeholder" in script and "search" in script:
+                return True  # composer present even on dashboard to test anti-short-circuit!
+            return False
+
+        mock_driver.execute_script.side_effect = fake_exec
+        ok = ensure_flow_project_workspace(
+            mock_driver,
+            start_url="https://flow.google.com/",
+            create_new_project=True,
+        )
+        self.assertTrue(ok)
+        self.assertTrue(state["clicked_new"])
+
+    def test_apply_flow_settings_targets_angular_flow_toggles_without_escape(self) -> None:
+        mock_driver = MagicMock()
+        mock_driver.current_url = "https://flow.google.com/project/abc"
+        mock_driver.switch_to = MagicMock()
+        popover_state = {"open": False}
+        toggle_calls: list[tuple[list[str], list[str]]] = []
+
+        def fake_exec(script, *args):
+            if ".settings-content" in script and "panel.querySelector" in script:
+                return popover_state["open"]
+            if "isSummaryText" in script and "bottomBtns" in script:
+                popover_state["open"] = True
+                return True
+            if "flow-toggles" in script and len(args) == 2:
+                group_targets, opt_targets = args
+                toggle_calls.append((list(group_targets), list(opt_targets)))
+                return opt_targets[0]
+            if "Chọn nhóm mô hình" in script and "open_combo_js" not in script and ".cdk-overlay-container" not in script:
+                return "Veo 3.1 - Lite [Lower Priority]"
+            if ".cdk-overlay-backdrop" in script:
+                popover_state["open"] = False
+                return True
+            return False
+
+        mock_driver.execute_script.side_effect = fake_exec
+        settings = VeoFlowSettings(
+            model="Veo 3.1 - Lite [Lower Priority]",
+            mode="ingredients",
+            aspect_ratio="16:9",
+            duration="8 giây",
+            outputs_per_prompt=1,
+        )
+        applied = apply_flow_settings(mock_driver, settings)
+        self.assertEqual(applied["type"], "video")
+        self.assertEqual(applied["mode"], "thành phần")
+        self.assertEqual(applied["aspect_ratio"], "16:9")
+        self.assertEqual(applied["model"], "Veo 3.1 - Lite [Lower Priority]")
+        self.assertEqual(applied["duration"], "8 giây")
+        self.assertEqual(applied["outputs_per_prompt"], "x1")
+        self.assertEqual(len(toggle_calls), 5)
+        mock_driver.switch_to.active_element.send_keys.assert_not_called()
+
+    def test_select_flow_model_picks_best_option_from_cdk_overlay(self) -> None:
+        mock_driver = MagicMock()
+        clicked_idx: list[int] = []
+
+        def fake_exec(script, *args):
+            if ".cdk-overlay-container" in script and "targetIdx" in script:
+                clicked_idx.append(args[0])
+                return True
+            if ".cdk-overlay-container" in script:
+                return [
+                    {"idx": 0, "text": "Veo 3.1 - Lite [Lower Priority]"},
+                    {"idx": 1, "text": "Veo 3.1 - Fast"},
+                    {"idx": 2, "text": "Veo 3.1 - Quality"},
+                ]
+            if "modelBtn.click()" in script:
+                return True
+            if "Chọn nhóm mô hình" in script:
+                return "Veo 3.1 - Lite [Lower Priority]"
+            return ""
+
+        mock_driver.execute_script.side_effect = fake_exec
+        chosen = _select_flow_model(mock_driver, "Veo 3.1 - Fast")
+        self.assertEqual(chosen, "Veo 3.1 - Fast")
+        self.assertEqual(clicked_idx, [1])
 
 
 class TestVeoFlowStudioUI(unittest.TestCase):
