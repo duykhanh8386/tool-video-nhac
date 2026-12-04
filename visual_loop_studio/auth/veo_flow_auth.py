@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import hashlib
 import json
 import os
@@ -12,11 +13,14 @@ import subprocess
 import tempfile
 import threading
 import time
+import zipfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
+
+import requests
 
 from utils.config import read_json, write_json
 from utils.paths import CACHE_DIR, VEO_FLOW_ACCOUNTS_FILE, VEO_FLOW_PROFILES_DIR
@@ -49,6 +53,16 @@ VEO_FLOW_COOKIE_DOMAIN_SUFFIXES: tuple[str, ...] = (
 EMAIL_REGEX = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 _VEO_DRIVER_START_LOCK = threading.Lock()
+_VEO_DRIVER_DOWNLOAD_LOCK = threading.Lock()
+
+CHROME_FOR_TESTING_MILESTONES_URL = (
+    "https://googlechromelabs.github.io/chrome-for-testing/"
+    "latest-versions-per-milestone-with-downloads.json"
+)
+CHROME_FOR_TESTING_CHANNELS_URL = (
+    "https://googlechromelabs.github.io/chrome-for-testing/"
+    "last-known-good-versions-with-downloads.json"
+)
 
 
 def _utc_now_formatted() -> str:
@@ -659,14 +673,14 @@ class VeoFlowAccountStore:
 
 
 def kill_chrome_on_profile(profile_dir: Path | str) -> None:
-    """Terminate leftover Chrome processes holding locks on the specified profile directory."""
+    """Terminate leftover Chrome/Edge/WebDriver processes holding locks on the specified profile directory."""
     p_str = str(Path(profile_dir).resolve())
     if not p_str or len(p_str) < 5:
         return
     try:
         escaped = p_str.replace("'", "''")
         ps_cmd = (
-            "Get-CimInstance Win32_Process -Filter \"name = 'chrome.exe'\" | "
+            "Get-CimInstance Win32_Process -Filter \"name = 'chrome.exe' OR name = 'msedge.exe' OR name = 'chromedriver.exe' OR name = 'msedgedriver.exe'\" | "
             f"Where-Object {{ $_.CommandLine -like '*{escaped}*' }} | "
             "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
         )
@@ -696,25 +710,45 @@ def clean_chrome_profile_locks(profile: Path | str) -> None:
             pass
 
 
-def find_system_chrome_executable() -> Path | None:
-    """Locate Google Chrome or Microsoft Edge for interactive login without automation flags."""
-    candidates: list[Path] = []
+def detect_veo_browser() -> tuple[str, Path | None]:
+    """Detect installed Google Chrome first (all paths), falling back to Microsoft Edge."""
+    chrome_candidates: list[Path] = []
     for env_key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
         root = os.environ.get(env_key)
         if root:
-            candidates.append(Path(root) / "Google/Chrome/Application/chrome.exe")
-            candidates.append(Path(root) / "Microsoft/Edge/Application/msedge.exe")
-    for cmd in ("chrome", "google-chrome", "msedge"):
+            chrome_candidates.append(Path(root) / "Google/Chrome/Application/chrome.exe")
+    for cmd in ("chrome", "google-chrome"):
         which_path = shutil.which(cmd)
         if which_path:
-            candidates.append(Path(which_path))
-    for cand in candidates:
+            chrome_candidates.append(Path(which_path))
+    for cand in chrome_candidates:
         try:
             if cand.is_file():
-                return cand
+                return "chrome", cand
         except OSError:
             continue
-    return None
+
+    edge_candidates: list[Path] = []
+    for env_key in ("PROGRAMFILES(X86)", "PROGRAMFILES", "LOCALAPPDATA"):
+        root = os.environ.get(env_key)
+        if root:
+            edge_candidates.append(Path(root) / "Microsoft/Edge/Application/msedge.exe")
+    which_edge = shutil.which("msedge")
+    if which_edge:
+        edge_candidates.append(Path(which_edge))
+    for cand in edge_candidates:
+        try:
+            if cand.is_file():
+                return "edge", cand
+        except OSError:
+            continue
+
+    return "", None
+
+
+def find_system_chrome_executable() -> Path | None:
+    """Locate Google Chrome or Microsoft Edge for interactive login without automation flags."""
+    return detect_veo_browser()[1]
 
 
 def launch_manual_login_browser(profile_dir: Path | str, start_url: str = VEO_FLOW_START_URL) -> subprocess.Popen:
@@ -759,24 +793,219 @@ def account_uses_saved_profile(account: VeoFlowAccount) -> bool:
     return False
 
 
+def detect_chrome_major_version(chrome_bin: Path | None) -> int | None:
+    """Read the Chrome major version from PE FileVersion metadata or sibling version folders."""
+    if chrome_bin is None:
+        return None
+    bin_path = Path(chrome_bin)
+    if not bin_path.is_file():
+        return None
+
+    if os.name == "nt":
+        try:
+            import ctypes.wintypes as wintypes
+
+            class _VSFixedFileInfo(ctypes.Structure):
+                _fields_ = [
+                    ("dwSignature", wintypes.DWORD),
+                    ("dwStrucVersion", wintypes.DWORD),
+                    ("dwFileVersionMS", wintypes.DWORD),
+                    ("dwFileVersionLS", wintypes.DWORD),
+                ]
+
+            ver_dll = ctypes.windll.version
+            size = ver_dll.GetFileVersionInfoSizeW(str(bin_path), None)
+            if size:
+                buf = ctypes.create_string_buffer(size)
+                if ver_dll.GetFileVersionInfoW(str(bin_path), 0, size, buf):
+                    ptr = ctypes.c_void_p()
+                    length = wintypes.UINT()
+                    if ver_dll.VerQueryValueW(buf, "\\", ctypes.byref(ptr), ctypes.byref(length)) and ptr.value:
+                        info = ctypes.cast(ptr, ctypes.POINTER(_VSFixedFileInfo)).contents
+                        major = int(info.dwFileVersionMS >> 16)
+                        if major > 0:
+                            return major
+        except Exception:
+            pass
+
+    try:
+        version_tuples: list[tuple[int, int, int, int]] = []
+        for child in bin_path.parent.iterdir():
+            if not child.is_dir():
+                continue
+            m = re.match(r"^(\d+)\.(\d+)\.(\d+)\.(\d+)$", child.name)
+            if m:
+                version_tuples.append(tuple(int(g) for g in m.groups()))  # type: ignore[arg-type]
+        if version_tuples:
+            version_tuples.sort(reverse=True)
+            return version_tuples[0][0]
+    except Exception:
+        pass
+    return None
+
+
+def parse_browser_major_from_driver_error(error_text: str) -> int | None:
+    """Extract the installed Chrome major version from a ChromeDriver SessionNotCreatedException."""
+    raw = str(error_text or "")
+    m = re.search(r"Current browser version is\s+(\d+)\.", raw, re.I)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def _pick_chromedriver_download_url(downloads: dict[str, Any]) -> str:
+    entries = list((downloads or {}).get("chromedriver") or [])
+    for plat in ("win64", "win32"):
+        for item in entries:
+            if isinstance(item, dict) and item.get("platform") == plat and item.get("url"):
+                return str(item["url"])
+    return ""
+
+
+def resolve_matching_chromedriver(
+    chrome_bin: Path | None,
+    *,
+    override_major: int | None = None,
+    force_refresh: bool = False,
+    cache_dir: Path | None = None,
+    log_cb: Any = None,
+) -> Path | None:
+    """Ensure a chromedriver.exe matching Chrome's exact major version is cached locally."""
+    log_cb = log_cb or (lambda _m: None)
+    major = int(override_major) if override_major else detect_chrome_major_version(chrome_bin)
+    if not major or major <= 0:
+        return None
+
+    base_dir = Path(cache_dir) if cache_dir is not None else (CACHE_DIR / "chromedrivers")
+    target_dir = base_dir / f"v{major}"
+    driver_exe = target_dir / "chromedriver.exe"
+
+    with _VEO_DRIVER_DOWNLOAD_LOCK:
+        if not force_refresh and driver_exe.is_file():
+            try:
+                if driver_exe.stat().st_size > 1_000_000:
+                    return driver_exe
+            except OSError:
+                pass
+
+        ver_str = str(major)
+        dl_url = ""
+        try:
+            resp = requests.get(CHROME_FOR_TESTING_MILESTONES_URL, timeout=15)
+            resp.raise_for_status()
+            milestones = (resp.json() or {}).get("milestones") or {}
+            m_info = milestones.get(str(major)) or {}
+            ver_str = str(m_info.get("version") or ver_str)
+            dl_url = _pick_chromedriver_download_url(m_info.get("downloads") or {})
+        except Exception:
+            dl_url = ""
+
+        if not dl_url:
+            try:
+                resp2 = requests.get(CHROME_FOR_TESTING_CHANNELS_URL, timeout=15)
+                resp2.raise_for_status()
+                channels = (resp2.json() or {}).get("channels") or {}
+                chosen = None
+                for ch_name in ("Stable", "Beta", "Dev", "Canary"):
+                    ch_data = channels.get(ch_name) or {}
+                    if str(ch_data.get("version") or "").startswith(f"{major}."):
+                        chosen = ch_data
+                        break
+                if chosen is None:
+                    chosen = channels.get("Stable") or {}
+                ver_str = str(chosen.get("version") or ver_str)
+                dl_url = _pick_chromedriver_download_url(chosen.get("downloads") or {})
+            except Exception as exc:
+                log_cb(f"⚠ Không truy vấn được danh sách ChromeDriver cho Chrome {major}: {exc}")
+                return None
+
+        if not dl_url:
+            return None
+
+        target_dir.mkdir(parents=True, exist_ok=True)
+        tmp_zip = target_dir / "chromedriver_dl.zip"
+        tmp_exe = target_dir / "chromedriver.exe.tmp"
+        log_cb(f"⬇ Đang tự tải ChromeDriver v{ver_str} khớp với Chrome {major} trên máy...")
+        try:
+            with requests.get(dl_url, stream=True, timeout=45) as dl_resp:
+                dl_resp.raise_for_status()
+                with open(tmp_zip, "wb") as out_f:
+                    for chunk in dl_resp.iter_content(chunk_size=65536):
+                        if chunk:
+                            out_f.write(chunk)
+
+            extracted = False
+            with zipfile.ZipFile(tmp_zip, "r") as zf:
+                for member in zf.namelist():
+                    if member.lower().endswith("chromedriver.exe"):
+                        with zf.open(member) as src_f, open(tmp_exe, "wb") as dst_f:
+                            shutil.copyfileobj(src_f, dst_f)
+                        extracted = True
+                        break
+
+            if not extracted or not tmp_exe.is_file() or tmp_exe.stat().st_size <= 1_000_000:
+                log_cb(f"⚠ File ChromeDriver tải về cho Chrome {major} không hợp lệ.")
+                return None
+
+            os.replace(tmp_exe, driver_exe)
+            log_cb(f"✔ Đã tải xong ChromeDriver v{ver_str} (Chrome {major}).")
+            return driver_exe
+        except Exception as exc:
+            log_cb(f"⚠ Lỗi tải ChromeDriver cho Chrome {major}: {exc}")
+            return None
+        finally:
+            for leftover in (tmp_zip, tmp_exe):
+                try:
+                    leftover.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
 def create_veo_flow_chrome_driver(
     profile: Path,
     download_dir: Path | None = None,
     headless: bool = False,
+    *,
+    startup_timeout: float = 90.0,
+    log_cb: Any = None,
+    cancel_check: Any = None,
+    clean_locks: bool = True,
 ):
-    """Create a Selenium ChromeDriver configured for Google Flow / Veo 3."""
+    """Create a Selenium Chrome/Edge WebDriver configured for Google Flow / Veo 3 with hang protection."""
     try:
         from selenium import webdriver
+        from selenium.webdriver.chrome.service import Service as ChromeService
+        from selenium.webdriver.edge.service import Service as EdgeService
     except ModuleNotFoundError as exc:
         raise RuntimeError("Thiếu Selenium. Hãy cài đặt: pip install selenium") from exc
 
+    log_cb = log_cb or (lambda _m: None)
+    cancel_check = cancel_check or (lambda: False)
+
     profile = Path(profile).resolve()
     profile.mkdir(parents=True, exist_ok=True)
-    clean_chrome_profile_locks(profile)
+    if clean_locks:
+        clean_chrome_profile_locks(profile)
 
-    options = webdriver.ChromeOptions()
+    browser_kind, browser_bin = detect_veo_browser()
+    is_edge = browser_kind == "edge"
+    browser_label = "Microsoft Edge" if is_edge else "Google Chrome"
+    options = webdriver.EdgeOptions() if is_edge else webdriver.ChromeOptions()
+    factory = webdriver.Edge if is_edge else webdriver.Chrome
+
+    if browser_bin is not None:
+        options.binary_location = str(browser_bin)
+
+    def _build_service(executable_path: Path | None = None):
+        if is_edge:
+            svc = EdgeService(executable_path=str(executable_path)) if executable_path else EdgeService()
+        else:
+            svc = ChromeService(executable_path=str(executable_path)) if executable_path else ChromeService()
+        if os.name == "nt":
+            svc.creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        return svc
+
     options.add_argument(f"--user-data-dir={profile}")
-    options.add_argument("--remote-debugging-port=0")
     options.add_argument("--no-first-run")
     options.add_argument("--no-default-browser-check")
     options.add_argument("--no-sandbox")
@@ -816,8 +1045,88 @@ def create_veo_flow_chrome_driver(
     options.add_experimental_option("prefs", prefs)
     options.page_load_strategy = "eager"
 
-    with _VEO_DRIVER_START_LOCK:
-        driver = webdriver.Chrome(options=options)
+    matched_driver = None if is_edge else resolve_matching_chromedriver(browser_bin, log_cb=log_cb)
+    bin_name = browser_bin.name if browser_bin is not None else "auto"
+    log_cb(
+        f"⚙ Đang khởi động {browser_label} ({bin_name}) + WebDriver "
+        "(lần đầu trên máy mới có thể mất 15-40s tải driver)..."
+    )
+
+    def _start_with_service(svc: Any) -> Any:
+        acquired = False
+        acquire_deadline = time.monotonic() + max(5.0, float(startup_timeout))
+        while time.monotonic() < acquire_deadline:
+            if cancel_check():
+                raise RuntimeError("Người dùng đã dừng trong lúc chờ khởi tạo trình duyệt.")
+            if _VEO_DRIVER_START_LOCK.acquire(timeout=0.5):
+                acquired = True
+                break
+        if not acquired:
+            raise TimeoutError(
+                f"Quá thời gian ({int(startup_timeout)}s) chờ lượt khởi tạo WebDriver khác hoàn tất."
+            )
+
+        driver_box: list[Any] = [None]
+        err_box: list[BaseException | None] = [None]
+        try:
+            def _start_target() -> None:
+                try:
+                    driver_box[0] = factory(options=options, service=svc)
+                except BaseException as exc:
+                    err_box[0] = exc
+
+            starter = threading.Thread(target=_start_target, daemon=True)
+            start_ts = time.monotonic()
+            last_beat = start_ts
+            starter.start()
+
+            while starter.is_alive():
+                if cancel_check():
+                    kill_chrome_on_profile(profile)
+                    raise RuntimeError("Người dùng đã dừng trong lúc khởi tạo trình duyệt.")
+                now = time.monotonic()
+                elapsed = now - start_ts
+                if elapsed >= float(startup_timeout):
+                    kill_chrome_on_profile(profile)
+                    raise TimeoutError(
+                        f"Quá thời gian ({int(startup_timeout)}s) mở {browser_label}/WebDriver. "
+                        "Hãy kiểm tra mạng (tải ChromeDriver lần đầu), tắt chặn antivirus/Windows Defender, "
+                        "hoặc đảm bảo đã cài Google Chrome bản mới nhất."
+                    )
+                if now - last_beat >= 15.0:
+                    last_beat = now
+                    log_cb(
+                        f"⏳ Đang khởi tạo WebDriver ({int(elapsed)}s)... "
+                        "(lần đầu trên laptop mới đang tải driver phù hợp phiên bản trình duyệt)"
+                    )
+                starter.join(timeout=0.5)
+
+            if err_box[0] is not None:
+                raise err_box[0]
+            return driver_box[0]
+        finally:
+            if acquired:
+                _VEO_DRIVER_START_LOCK.release()
+
+    service = _build_service(matched_driver)
+    try:
+        driver = _start_with_service(service)
+    except Exception as exc:
+        actual_major = parse_browser_major_from_driver_error(str(exc)) if not is_edge else None
+        if actual_major:
+            log_cb(f"🔄 Phát hiện lệch phiên bản ChromeDriver — tự tải lại ChromeDriver v{actual_major}...")
+            retry_driver = resolve_matching_chromedriver(
+                browser_bin,
+                override_major=actual_major,
+                force_refresh=True,
+                log_cb=log_cb,
+            )
+            if retry_driver is not None:
+                driver = _start_with_service(_build_service(retry_driver))
+            else:
+                raise
+        else:
+            raise
 
     try:
         driver.execute_cdp_cmd(

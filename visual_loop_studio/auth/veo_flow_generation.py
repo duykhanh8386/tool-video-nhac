@@ -2600,7 +2600,6 @@ class VeoFlowBatchRunnerThread(QThread):
                 use_saved_profile = account_uses_saved_profile(acc)
                 if use_saved_profile:
                     worker_profile = Path(acc.profile_dir).resolve()
-                    clean_chrome_profile_locks(worker_profile)
                 else:
                     worker_profile = temp_dl_dir / "cookie_profile"
                     worker_profile.mkdir(parents=True, exist_ok=True)
@@ -2623,6 +2622,10 @@ class VeoFlowBatchRunnerThread(QThread):
                         worker_profile,
                         download_dir=temp_dl_dir,
                         headless=self.headless,
+                        startup_timeout=90.0,
+                        log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
+                        cancel_check=lambda: self._stopped,
+                        clean_locks=True,
                     )
                     driver.set_page_load_timeout(45)
 

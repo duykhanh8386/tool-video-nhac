@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 import shutil
 import subprocess
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -25,9 +27,13 @@ from auth.veo_flow_auth import (
     VeoFlowAccountStore,
     account_uses_saved_profile,
     check_veo_flow_login_status,
+    create_veo_flow_chrome_driver,
+    detect_veo_browser,
     inject_veo_flow_cookies,
     is_veo_flow_host,
+    parse_browser_major_from_driver_error,
     parse_veo_flow_cookies,
+    resolve_matching_chromedriver,
 )
 from auth.veo_flow_generation import (
     VeoFlowSettings,
@@ -234,6 +240,174 @@ class TestVeoFlowCookiesAndStore(unittest.TestCase):
             self.assertEqual(updated.cookies, [])
             self.assertEqual(updated.status, "active")
             self.assertEqual(updated.auth_mode_label, "Chrome Profile")
+
+    def test_detect_veo_browser_prefers_all_chrome_paths_before_edge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pf = root / "ProgramFiles"
+            pfx86 = root / "ProgramFilesX86"
+            local_app = root / "LocalAppData"
+            edge_bin = pf / "Microsoft" / "Edge" / "Application" / "msedge.exe"
+            chrome_bin = local_app / "Google" / "Chrome" / "Application" / "chrome.exe"
+            edge_bin.parent.mkdir(parents=True, exist_ok=True)
+            edge_bin.write_bytes(b"edge")
+
+            env_map = {
+                "PROGRAMFILES": str(pf),
+                "PROGRAMFILES(X86)": str(pfx86),
+                "LOCALAPPDATA": str(local_app),
+            }
+            with patch.dict(os.environ, env_map, clear=False), patch("auth.veo_flow_auth.shutil.which", return_value=None):
+                # Only Edge exists -> falls back to Edge
+                self.assertEqual(detect_veo_browser(), ("edge", edge_bin))
+
+                # Chrome in LOCALAPPDATA exists -> Chrome wins over Edge in PROGRAMFILES!
+                chrome_bin.parent.mkdir(parents=True, exist_ok=True)
+                chrome_bin.write_bytes(b"chrome")
+                self.assertEqual(detect_veo_browser(), ("chrome", chrome_bin))
+
+    def test_create_driver_sets_binary_location_omits_remote_debugging_port_and_times_out_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = Path(tmp) / "profile"
+            fake_chrome = Path(tmp) / "chrome.exe"
+            captured: dict[str, object] = {}
+
+            def fake_factory(*, options=None, service=None):
+                captured["options"] = options
+                captured["service"] = service
+                return MagicMock()
+
+            with (
+                patch("auth.veo_flow_auth.detect_veo_browser", return_value=("chrome", fake_chrome)),
+                patch("auth.veo_flow_auth.resolve_matching_chromedriver", return_value=None),
+                patch("auth.veo_flow_auth.clean_chrome_profile_locks"),
+                patch("selenium.webdriver.Chrome", side_effect=fake_factory),
+            ):
+                drv = create_veo_flow_chrome_driver(prof, headless=True, startup_timeout=5.0)
+                self.assertIsNotNone(drv)
+                opts = captured["options"]
+                self.assertEqual(opts.binary_location, str(fake_chrome))
+                self.assertNotIn("--remote-debugging-port=0", opts.arguments)
+
+            def slow_factory(*, options=None, service=None):
+                time.sleep(1.5)
+                return MagicMock()
+
+            with (
+                patch("auth.veo_flow_auth.detect_veo_browser", return_value=("chrome", fake_chrome)),
+                patch("auth.veo_flow_auth.resolve_matching_chromedriver", return_value=None),
+                patch("auth.veo_flow_auth.clean_chrome_profile_locks"),
+                patch("auth.veo_flow_auth.kill_chrome_on_profile") as mock_kill,
+                patch("selenium.webdriver.Chrome", side_effect=slow_factory),
+            ):
+                with self.assertRaises(TimeoutError):
+                    create_veo_flow_chrome_driver(prof, headless=True, startup_timeout=0.3)
+                mock_kill.assert_called_once()
+
+    def test_parse_browser_major_and_resolve_matching_chromedriver_downloads_and_caches(self) -> None:
+        err_msg = (
+            "Message: session not created: This version of ChromeDriver only supports Chrome version 151\n"
+            "Current browser version is 158.0.8127.37 with binary path C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+        )
+        self.assertEqual(parse_browser_major_from_driver_error(err_msg), 158)
+        self.assertIsNone(parse_browser_major_from_driver_error("unrelated error"))
+
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w") as zf:
+            zf.writestr("chromedriver-win64/chromedriver.exe", b"MZ" + (b"0" * 1_200_000))
+        zip_bytes = zip_buf.getvalue()
+
+        class _FakeResp:
+            def __init__(self, json_data=None, raw_bytes: bytes = b""):
+                self._json = json_data
+                self._raw = raw_bytes
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return self._json
+
+            def iter_content(self, chunk_size=65536):
+                for i in range(0, len(self._raw), chunk_size):
+                    yield self._raw[i:i + chunk_size]
+
+        milestone_payload = {
+            "milestones": {
+                "158": {
+                    "version": "158.0.8127.107",
+                    "downloads": {
+                        "chromedriver": [
+                            {"platform": "win64", "url": "https://cdn.example/chromedriver-win64.zip"}
+                        ]
+                    },
+                }
+            }
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_root = Path(tmp) / "drv_cache"
+
+            def fake_get(url, **_kwargs):
+                if "milestone" in url:
+                    return _FakeResp(json_data=milestone_payload)
+                return _FakeResp(raw_bytes=zip_bytes)
+
+            with patch("auth.veo_flow_auth.requests.get", side_effect=fake_get) as mock_get:
+                resolved = resolve_matching_chromedriver(
+                    None,
+                    override_major=158,
+                    cache_dir=cache_root,
+                )
+                self.assertIsNotNone(resolved)
+                self.assertEqual(resolved, cache_root / "v158" / "chromedriver.exe")
+                self.assertTrue(resolved.is_file())
+                self.assertEqual(mock_get.call_count, 2)
+
+                # Second lookup hits disk cache with zero network requests
+                cached = resolve_matching_chromedriver(
+                    None,
+                    override_major=158,
+                    cache_dir=cache_root,
+                )
+                self.assertEqual(cached, resolved)
+                self.assertEqual(mock_get.call_count, 2)
+
+    def test_create_driver_uses_matched_chromedriver_and_auto_recovers_on_version_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = Path(tmp) / "profile"
+            fake_chrome = Path(tmp) / "chrome.exe"
+            drv_151 = Path(tmp) / "v151" / "chromedriver.exe"
+            drv_158 = Path(tmp) / "v158" / "chromedriver.exe"
+            used_paths: list[str] = []
+
+            def mismatch_then_ok(*, options=None, service=None):
+                used_paths.append(str(getattr(service, "path", "")))
+                if len(used_paths) == 1:
+                    raise RuntimeError(
+                        "session not created: This version of ChromeDriver only supports Chrome version 151\n"
+                        "Current browser version is 158.0.8127.37"
+                    )
+                return MagicMock()
+
+            with (
+                patch("auth.veo_flow_auth.detect_veo_browser", return_value=("chrome", fake_chrome)),
+                patch("auth.veo_flow_auth.clean_chrome_profile_locks"),
+                patch("auth.veo_flow_auth.resolve_matching_chromedriver", side_effect=[drv_151, drv_158]) as mock_res,
+                patch("selenium.webdriver.Chrome", side_effect=mismatch_then_ok),
+            ):
+                drv = create_veo_flow_chrome_driver(prof, headless=True, startup_timeout=5.0)
+                self.assertIsNotNone(drv)
+                self.assertEqual(used_paths, [str(drv_151), str(drv_158)])
+                self.assertEqual(mock_res.call_count, 2)
+                self.assertEqual(mock_res.call_args_list[1].kwargs["override_major"], 158)
+                self.assertTrue(mock_res.call_args_list[1].kwargs["force_refresh"])
 
 
 class TestVeoFlowHelpersAndMedia(unittest.TestCase):
