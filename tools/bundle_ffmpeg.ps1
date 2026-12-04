@@ -16,12 +16,28 @@ if ($Download) {
     $extractPath = Join-Path $temporaryRoot 'extracted'
     New-Item -ItemType Directory -Force -Path $temporaryRoot | Out-Null
     try {
-        Invoke-WebRequest -UseBasicParsing -Uri $archiveUrl -OutFile $archivePath
-        Invoke-WebRequest -UseBasicParsing -Uri $checksumUrl -OutFile $checksumPath
-        $expectedHash = (Get-Content -Raw -LiteralPath $checksumPath).Trim().Split()[0].ToLowerInvariant()
-        $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archivePath).Hash.ToLowerInvariant()
-        if ($expectedHash -notmatch '^[0-9a-f]{64}$' -or $actualHash -ne $expectedHash) {
-            throw 'Downloaded FFmpeg archive failed SHA-256 verification.'
+        $maxAttempts = 4
+        $actualHash = ''
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            try {
+                Remove-Item -LiteralPath $archivePath, $checksumPath -Force -ErrorAction SilentlyContinue
+                Invoke-WebRequest -UseBasicParsing -Uri $archiveUrl -OutFile $archivePath
+                Invoke-WebRequest -UseBasicParsing -Uri $checksumUrl -OutFile $checksumPath
+                $expectedHash = (Get-Content -Raw -LiteralPath $checksumPath).Trim().Split()[0].ToLowerInvariant()
+                $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archivePath).Hash.ToLowerInvariant()
+                if ($expectedHash -notmatch '^[0-9a-f]{64}$' -or $actualHash -ne $expectedHash) {
+                    throw 'Downloaded FFmpeg archive failed SHA-256 verification.'
+                }
+                break
+            }
+            catch {
+                if ($attempt -ge $maxAttempts) {
+                    throw
+                }
+                $delaySeconds = 5 * $attempt
+                Write-Warning ("FFmpeg download attempt {0}/{1} failed: {2}. Retrying in {3}s..." -f $attempt, $maxAttempts, $_.Exception.Message, $delaySeconds)
+                Start-Sleep -Seconds $delaySeconds
+            }
         }
         Expand-Archive -LiteralPath $archivePath -DestinationPath $extractPath -Force
         $ffmpegFile = Get-ChildItem -LiteralPath $extractPath -Filter ffmpeg.exe -Recurse -File | Select-Object -First 1
