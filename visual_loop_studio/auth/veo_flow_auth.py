@@ -23,7 +23,9 @@ from utils.paths import CACHE_DIR, VEO_FLOW_ACCOUNTS_FILE, VEO_FLOW_PROFILES_DIR
 from utils.process import hidden_process_kwargs
 
 
-VEO_FLOW_START_URL = "https://labs.google/fx/vi/tools/flow"
+VEO_FLOW_START_URL = "https://flow.google.com/"
+
+VEO_FLOW_HOSTS: tuple[str, ...] = ("labs.google", "flow.google", "flow.google.com")
 
 VEO_FLOW_MODELS: tuple[str, ...] = (
     "Veo 3.1 - Lite [Lower Priority]",
@@ -115,6 +117,7 @@ class VeoFlowAccount:
     profile_dir: str = ""
     cookies: list[dict[str, Any]] = field(default_factory=list)
     cookie_raw: str = ""
+    auth_mode: str = ""  # "", "profile", "cookie"
     status: str = "unchecked"  # "active", "need_login", "running", "quota", "expired", "error", "done", "unchecked"
     status_message: str = "Chưa kiểm tra"
     last_checked: str = ""
@@ -124,6 +127,8 @@ class VeoFlowAccount:
 
     @property
     def auth_mode_label(self) -> str:
+        if self.auth_mode == "profile" or profile_has_saved_session(self.profile_dir):
+            return "Chrome Profile"
         if self.cookies:
             return f"Cookie ({len(self.cookies)})"
         return "Chrome Profile"
@@ -168,6 +173,7 @@ class VeoFlowAccount:
             profile_dir=str(data.get("profile_dir") or ""),
             cookies=list(data.get("cookies") or []),
             cookie_raw=str(data.get("cookie_raw") or ""),
+            auth_mode=str(data.get("auth_mode") or ""),
             status=str(data.get("status") or "unchecked"),
             status_message=str(data.get("status_message") or "Chưa kiểm tra"),
             last_checked=str(data.get("last_checked") or ""),
@@ -175,6 +181,20 @@ class VeoFlowAccount:
             tasks_completed=int(data.get("tasks_completed") or 0),
             created_at=str(data.get("created_at") or ""),
         )
+
+
+def is_veo_flow_host(url_or_host: str) -> bool:
+    """Return True if the URL or hostname belongs to Google Flow (labs.google or flow.google[.com])."""
+    raw = str(url_or_host or "").strip().lower()
+    if not raw:
+        return False
+    if "://" in raw:
+        host = (urlparse(raw).hostname or "").lower()
+    else:
+        host = raw.split("/")[0].split(":")[0].lstrip(".").lower()
+    if not host:
+        return False
+    return any(host == dom or host.endswith("." + dom) for dom in VEO_FLOW_HOSTS)
 
 
 def _normalize_cookie_domain(raw_domain: str) -> str:
@@ -271,18 +291,33 @@ def parse_veo_flow_cookies(raw: str) -> list[dict[str, Any]]:
             except Exception:
                 pass
 
+        raw_dom = str(item.get("domain") or "").strip().lower()
+        norm_domain = _normalize_cookie_domain(raw_dom)
+        if "hostOnly" in item:
+            host_only = bool(item["hostOnly"])
+        else:
+            host_only = name.startswith("__Host-") or (
+                bool(raw_dom)
+                and not raw_dom.startswith(".")
+                and any(raw_dom == h for h in VEO_FLOW_HOSTS)
+            )
+
+        path_val = "/" if name.startswith("__Host-") else str(item.get("path") or "/")
+        same_site = _normalize_same_site(item.get("sameSite"))
+        secure_val = bool(item.get("secure", True)) or name.startswith(("__Secure-", "__Host-")) or same_site == "None"
+
         cookie_dict: dict[str, Any] = {
             "name": name,
             "value": value,
-            "domain": _normalize_cookie_domain(str(item.get("domain") or "")),
-            "path": str(item.get("path") or "/"),
-            "secure": bool(item.get("secure", True)),
+            "domain": norm_domain,
+            "path": path_val,
+            "secure": secure_val,
+            "hostOnly": host_only,
         }
 
         if "httpOnly" in item:
             cookie_dict["httpOnly"] = bool(item["httpOnly"])
 
-        same_site = _normalize_same_site(item.get("sameSite"))
         if same_site:
             cookie_dict["sameSite"] = same_site
 
@@ -461,6 +496,7 @@ class VeoFlowAccountStore:
                 name=clean_name,
                 email=clean_email,
                 profile_dir=str(profile_path.resolve()),
+                auth_mode="profile",
                 status="need_login",
                 status_message="Cần mở Chrome đăng nhập Google",
                 last_checked="",
@@ -522,6 +558,25 @@ class VeoFlowAccountStore:
             self.save(account)
             return True
 
+    def mark_profile_logged_in(
+        self,
+        account_id: str,
+        message: str = "Đã đăng nhập Chrome Profile",
+    ) -> bool:
+        """Switch an account cleanly to its saved Chrome Profile session and clear stale cookies."""
+        with self._lock:
+            account = self.get(account_id)
+            if not account:
+                return False
+            account.auth_mode = "profile"
+            account.cookies = []
+            account.cookie_raw = ""
+            account.status = "active"
+            account.status_message = message
+            account.last_checked = _utc_now_formatted()
+            self.save(account)
+            return True
+
     def import_from_json(self, raw_text: str, default_name: str = "", default_email: str = "") -> VeoFlowAccount:
         with self._lock:
             cookies = parse_veo_flow_cookies(raw_text)
@@ -541,6 +596,7 @@ class VeoFlowAccountStore:
                 profile_dir=str(profile_path.resolve()),
                 cookies=cookies,
                 cookie_raw=raw_text,
+                auth_mode="cookie",
                 status="unchecked",
                 status_message="Chưa kiểm tra",
                 last_checked="",
@@ -577,6 +633,7 @@ class VeoFlowAccountStore:
                         profile_dir=str(profile_path.resolve()),
                         cookies=cookies,
                         cookie_raw=content,
+                        auth_mode="cookie",
                         status="unchecked",
                         status_message="Chưa kiểm tra",
                         last_checked="",
@@ -683,12 +740,23 @@ def launch_manual_login_browser(profile_dir: Path | str, start_url: str = VEO_FL
 
 def profile_has_saved_session(profile_dir: Path | str) -> bool:
     """Return True if the Chrome profile directory contains saved Google session artifacts."""
+    if not str(profile_dir or "").strip():
+        return False
     root = Path(profile_dir)
     cookie_files = (
         root / "Default" / "Network" / "Cookies",
         root / "Default" / "Cookies",
     )
     return (root / "Local State").is_file() and any(path.is_file() for path in cookie_files)
+
+
+def account_uses_saved_profile(account: VeoFlowAccount) -> bool:
+    """Prefer saved Chrome Profile whenever manually logged in, even if old cookies existed."""
+    if account.auth_mode == "profile":
+        return True
+    if profile_has_saved_session(account.profile_dir):
+        return True
+    return False
 
 
 def create_veo_flow_chrome_driver(
@@ -793,14 +861,26 @@ def inject_veo_flow_cookies(
                 if not name:
                     continue
                 domain = str(cookie.get("domain") or ".labs.google").strip()
+                host_clean = domain.lstrip(".") or "labs.google"
+                raw_host_only = cookie.get("hostOnly")
+                if raw_host_only is not None:
+                    is_host_only = bool(raw_host_only) or name.startswith("__Host-")
+                else:
+                    is_host_only = name.startswith("__Host-") or (
+                        bool(domain)
+                        and not domain.startswith(".")
+                        and any(domain.lower() == h for h in VEO_FLOW_HOSTS)
+                    )
                 payload: dict[str, Any] = {
                     "name": name,
                     "value": str(cookie.get("value") or ""),
-                    "domain": domain,
-                    "path": str(cookie.get("path") or "/"),
-                    "secure": bool(cookie.get("secure", True)),
+                    "url": f"https://{host_clean}/",
+                    "path": "/" if name.startswith("__Host-") else str(cookie.get("path") or "/"),
+                    "secure": bool(cookie.get("secure", True)) or name.startswith(("__Secure-", "__Host-")),
                     "httpOnly": bool(cookie.get("httpOnly", False)),
                 }
+                if not is_host_only:
+                    payload["domain"] = domain
                 if cookie.get("sameSite") in ("Strict", "Lax", "None"):
                     payload["sameSite"] = cookie["sameSite"]
                 if cookie.get("expiry"):
@@ -875,33 +955,49 @@ def check_veo_flow_login_status(driver: Any) -> tuple[bool, str, str]:
             const r = el.getBoundingClientRect();
             return r.width > 0 && r.height > 0;
         });
-        const btnTexts = btns.map(b => ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')).trim().toLowerCase());
 
-        const hasWorkspaceCue = (
+        const hasSignInGate = btns.some(b => {
+            const inner = (b.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+            const aria = (b.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+            const href = (b.getAttribute('href') || '').toLowerCase();
+            return (
+                inner === 'sign in' ||
+                aria === 'sign in' ||
+                inner === 'đăng nhập' ||
+                aria === 'đăng nhập' ||
+                inner.includes('sign in with google') ||
+                aria.includes('sign in with google') ||
+                inner.includes('đăng nhập bằng google') ||
+                aria.includes('đăng nhập bằng google') ||
+                inner.includes('continue with google') ||
+                aria.includes('continue with google') ||
+                href.includes('accounts.google.com/servicelogin') ||
+                href.includes('accounts.google.com/v3/signin')
+            );
+        });
+
+        const hasStrongWorkspace = (
             hasComposer ||
             lower.includes('dự án mới') ||
             lower.includes('new project') ||
-            lower.includes('create with flow') ||
+            lower.includes('dự án của bạn') ||
+            lower.includes('your projects') ||
+            lower.includes('thư viện') ||
+            lower.includes('tất cả nội dung') ||
+            lower.includes('thùng rác') ||
             lower.includes('bạn muốn tạo những gì') ||
             lower.includes('what do you want to create') ||
-            lower.includes('veo 3') ||
-            lower.includes('veo 2')
-        );
-
-        const hasSignInGate = btnTexts.some(t =>
-            t === 'sign in' ||
-            t === 'đăng nhập' ||
-            t.includes('sign in with google') ||
-            t.includes('đăng nhập bằng google') ||
-            t.includes('continue with google')
+            lower.includes('all media')
         );
 
         const hasAvatar = Boolean(
-            document.querySelector('img[src*="googleusercontent"], a[aria-label*="@"], button[aria-label*="@"]')
+            document.querySelector(
+                'img[src*="googleusercontent"], a[href*="accounts.google.com/SignOutOptions"], a[aria-label*="@"], button[aria-label*="@"], a[aria-label*="Google Account"], button[aria-label*="Google Account"], a[aria-label*="Tài khoản Google"], button[aria-label*="Tài khoản Google"]'
+            )
         );
 
         return {
-            hasWorkspaceCue: hasWorkspaceCue,
+            hasStrongWorkspace: hasStrongWorkspace,
             hasSignInGate: hasSignInGate,
             hasAvatar: hasAvatar,
             hasComposer: hasComposer,
@@ -914,26 +1010,63 @@ def check_veo_flow_login_status(driver: Any) -> tuple[bool, str, str]:
     except Exception:
         res = None
 
-    host = ""
-    try:
-        host = (urlparse(current_url).hostname or "").lower()
-    except Exception:
-        host = ""
-
-    is_flow_host = any(host == dom or host.endswith("." + dom) for dom in ("labs.google", "flow.google"))
+    is_flow_host = is_veo_flow_host(current_url)
 
     if isinstance(res, dict):
-        has_cue = bool(res.get("hasWorkspaceCue"))
+        has_strong = bool(res.get("hasStrongWorkspace"))
         has_gate = bool(res.get("hasSignInGate"))
         has_avatar = bool(res.get("hasAvatar"))
-        if is_flow_host and (has_cue or has_avatar) and not has_gate:
+        has_composer = bool(res.get("hasComposer"))
+        if is_flow_host and (has_avatar or has_composer or (has_strong and not has_gate)):
             return True, detected_email, "Đang hoạt động"
-        if is_flow_host and has_cue and has_avatar:
-            return True, detected_email, "Đang hoạt động"
-        if has_gate and not has_avatar:
+        if has_gate and not has_avatar and not has_composer:
             return False, detected_email, "Chưa đăng nhập hoặc cookie hết hạn"
 
     return False, detected_email, "Chưa vào được workspace Google Flow"
+
+
+def wait_for_veo_flow_login(
+    driver: Any,
+    *,
+    timeout: float = 18.0,
+    poll_interval: float = 1.0,
+    cancel_check: Any = None,
+) -> tuple[bool, str, str]:
+    """Poll until the Google Flow SPA finishes hydrating and reports signed-in status."""
+    cancel_check = cancel_check or (lambda: False)
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    last_email = ""
+    last_msg = "Hết hạn hoặc chưa đăng nhập"
+    signin_first_seen: float | None = None
+
+    while time.monotonic() < deadline:
+        if cancel_check():
+            return False, last_email, "Đã hủy kiểm tra đăng nhập"
+        is_ok, found_email, msg = check_veo_flow_login_status(driver)
+        if found_email:
+            last_email = found_email
+        last_msg = msg
+        if is_ok:
+            return True, last_email, msg
+
+        cur_url = str(getattr(driver, "current_url", "") or "").lower()
+        if "accounts.google.com" in cur_url:
+            if signin_first_seen is None:
+                signin_first_seen = time.monotonic()
+            elif time.monotonic() - signin_first_seen >= 3.0:
+                return False, last_email, msg
+        else:
+            signin_first_seen = None
+
+        time.sleep(poll_interval)
+    return False, last_email, last_msg
+
+
+def _cookies_target_flow_google_com_only(cookies: list[dict[str, Any]]) -> bool:
+    doms = [str(c.get("domain") or "").lower() for c in cookies]
+    has_flow_com = any("flow.google.com" in d for d in doms)
+    has_labs = any("labs.google" in d for d in doms)
+    return has_flow_com and not has_labs
 
 
 def check_single_veo_flow_account(
@@ -943,19 +1076,20 @@ def check_single_veo_flow_account(
     start_url: str = VEO_FLOW_START_URL,
     driver_factory: Any = None,
 ) -> tuple[bool, str, str]:
-    """Verify whether a saved Cookie or Chrome Profile account is logged into Google Flow."""
-    uses_cookies = bool(account.cookies)
-    if not uses_cookies and not profile_has_saved_session(account.profile_dir):
-        return False, account.email, "Chưa có cookie hoặc phiên Chrome (bấm Mở Chrome đăng nhập)"
-
-    temp_dir: Path | None = None
-    if uses_cookies:
+    """Verify whether a saved Chrome Profile or Cookie account is logged into Google Flow."""
+    use_saved_profile = account_uses_saved_profile(account)
+    if use_saved_profile:
+        if not profile_has_saved_session(account.profile_dir):
+            return False, account.email, "Chưa có cookie hoặc phiên Chrome (bấm Mở Chrome đăng nhập)"
+        profile_dir = Path(account.profile_dir).resolve()
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        temp_dir: Path | None = None
+    elif account.cookies:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         temp_dir = Path(tempfile.mkdtemp(prefix="veo_chk_", dir=CACHE_DIR))
         profile_dir = temp_dir
     else:
-        profile_dir = Path(account.profile_dir).resolve()
-        profile_dir.mkdir(parents=True, exist_ok=True)
+        return False, account.email, "Chưa có cookie hoặc phiên Chrome (bấm Mở Chrome đăng nhập)"
 
     driver = None
     try:
@@ -965,25 +1099,32 @@ def check_single_veo_flow_account(
             driver = create_veo_flow_chrome_driver(profile_dir, headless=headless)
             driver.set_page_load_timeout(40)
 
-        if uses_cookies:
-            inject_veo_flow_cookies(driver, account.cookies, target_url=start_url or VEO_FLOW_START_URL)
+        target = start_url or VEO_FLOW_START_URL
+        if use_saved_profile:
+            driver.get(target)
         else:
-            driver.get(start_url or VEO_FLOW_START_URL)
+            inject_veo_flow_cookies(driver, account.cookies, target_url=target)
 
-        deadline = time.monotonic() + 14.0
-        last_email = account.email
-        last_msg = "Hết hạn hoặc chưa đăng nhập"
-        while time.monotonic() < deadline:
-            is_ok, found_email, msg = check_veo_flow_login_status(driver)
-            if found_email:
-                last_email = found_email
-            last_msg = msg
-            if is_ok:
-                return True, last_email, msg
-            if "accounts.google.com" in str(getattr(driver, "current_url", "") or "").lower():
-                return False, last_email, msg
-            time.sleep(1.0)
-        return False, last_email, last_msg
+        is_ok, found_email, msg = wait_for_veo_flow_login(driver, timeout=14.0)
+        last_email = found_email or account.email
+        if is_ok:
+            return True, last_email, msg
+
+        if (
+            not use_saved_profile
+            and account.cookies
+            and _cookies_target_flow_google_com_only(account.cookies)
+            and "labs.google" in target.lower()
+        ):
+            driver.get("https://flow.google.com/")
+            is_ok2, found_email2, msg2 = wait_for_veo_flow_login(driver, timeout=12.0)
+            if found_email2:
+                last_email = found_email2
+            if is_ok2:
+                return True, last_email, msg2
+            return False, last_email, msg2
+
+        return False, last_email, msg
     except Exception as exc:
         return False, account.email, f"Lỗi kiểm tra: {exc}"
     finally:

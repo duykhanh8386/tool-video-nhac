@@ -45,7 +45,7 @@ class AppSettings:
     movoa_trim_seconds: float = 1.5
     movoa_aspect_ratio: str = "16:9"
     movoa_last_output_folder: str = ""
-    veo_flow_start_url: str = "https://labs.google/fx/vi/tools/flow"
+    veo_flow_start_url: str = "https://flow.google.com/"
     veo_flow_headless: bool = False
     veo_flow_concurrency: int = 1
     veo_flow_model: str = "Veo 3.1 - Lite [Lower Priority]"

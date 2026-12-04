@@ -23,6 +23,10 @@ from auth.veo_flow_auth import (
     VEO_FLOW_MODELS,
     VeoFlowAccount,
     VeoFlowAccountStore,
+    account_uses_saved_profile,
+    check_veo_flow_login_status,
+    inject_veo_flow_cookies,
+    is_veo_flow_host,
     parse_veo_flow_cookies,
 )
 from auth.veo_flow_generation import (
@@ -129,6 +133,96 @@ class TestVeoFlowCookiesAndStore(unittest.TestCase):
             self.assertIsNone(store.get(a1.account_id))
             store.clear_all()
             self.assertEqual(store.all(), [])
+
+    def test_flow_google_com_host_and_host_only_cookie_injection(self) -> None:
+        self.assertTrue(is_veo_flow_host("https://flow.google.com/"))
+        self.assertTrue(is_veo_flow_host("https://labs.google/fx/vi/tools/flow"))
+        self.assertTrue(is_veo_flow_host("https://flow.google/"))
+        self.assertFalse(is_veo_flow_host("https://accounts.google.com/v3/signin"))
+
+        raw = (
+            '[{"name": "OSID", "value": "v_osid", "domain": "flow.google.com", "httpOnly": true, "secure": true},'
+            '{"name": "__Secure-OSID", "value": "v_sosid", "domain": "flow.google.com", "httpOnly": true, "secure": true},'
+            '{"name": "SID", "value": "v_sid", "domain": ".google.com", "httpOnly": false, "secure": true}]'
+        )
+        parsed = parse_veo_flow_cookies(raw)
+        self.assertTrue(parsed[0]["hostOnly"])
+        self.assertTrue(parsed[1]["hostOnly"])
+        self.assertFalse(parsed[2]["hostOnly"])
+
+        mock_driver = MagicMock()
+        cdp_calls: list[tuple[str, dict]] = []
+        mock_driver.execute_cdp_cmd.side_effect = lambda cmd, params: cdp_calls.append((cmd, params))
+        inject_veo_flow_cookies(mock_driver, parsed, target_url="https://labs.google/fx/vi/tools/flow")
+
+        set_cookie_payloads = [params for cmd, params in cdp_calls if cmd == "Network.setCookie"]
+        self.assertEqual(len(set_cookie_payloads), 3)
+        self.assertEqual(set_cookie_payloads[0]["url"], "https://flow.google.com/")
+        self.assertNotIn("domain", set_cookie_payloads[0])
+        self.assertNotIn("domain", set_cookie_payloads[1])
+        self.assertEqual(set_cookie_payloads[2]["domain"], ".google.com")
+
+    def test_legacy_cookie_without_host_only_flag_on_flow_google_com(self) -> None:
+        legacy_cookies = [
+            {"name": "OSID", "value": "legacy_v", "domain": "flow.google.com", "path": "/", "secure": True, "httpOnly": True},
+            {"name": "SID", "value": "legacy_sid", "domain": ".google.com", "path": "/", "secure": True, "httpOnly": False},
+        ]
+        mock_driver = MagicMock()
+        cdp_calls: list[tuple[str, dict]] = []
+        mock_driver.execute_cdp_cmd.side_effect = lambda cmd, params: cdp_calls.append((cmd, params))
+        inject_veo_flow_cookies(mock_driver, legacy_cookies, target_url="https://flow.google.com/")
+
+        set_cookie_payloads = [params for cmd, params in cdp_calls if cmd == "Network.setCookie"]
+        self.assertEqual(len(set_cookie_payloads), 2)
+        self.assertEqual(set_cookie_payloads[0]["url"], "https://flow.google.com/")
+        self.assertNotIn("domain", set_cookie_payloads[0])
+        self.assertEqual(set_cookie_payloads[1]["domain"], ".google.com")
+
+    def test_check_veo_flow_login_status_sign_in_gate_vs_authenticated(self) -> None:
+        mock_driver = MagicMock()
+        mock_driver.current_url = "https://flow.google.com/"
+        mock_driver.page_source = ""
+        mock_driver.execute_script.side_effect = [
+            "",  # extract_email_from_flow_page
+            {"hasStrongWorkspace": False, "hasSignInGate": True, "hasAvatar": False, "hasComposer": False, "snippet": "Sign in"},
+            "user@gmail.com",  # extract_email_from_flow_page
+            {"hasStrongWorkspace": True, "hasSignInGate": False, "hasAvatar": True, "hasComposer": True, "snippet": "Dự án mới"},
+        ]
+
+        ok_out, _email_out, _msg_out = check_veo_flow_login_status(mock_driver)
+        self.assertFalse(ok_out)
+
+        ok_in, email_in, _msg_in = check_veo_flow_login_status(mock_driver)
+        self.assertTrue(ok_in)
+        self.assertEqual(email_in, "user@gmail.com")
+
+    def test_saved_chrome_profile_takes_priority_and_mark_profile_clears_stale_cookies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = VeoFlowAccountStore(root / "veo_accounts.json", profiles_dir=root / "profiles")
+            acc = store.import_from_json(
+                '[{"name": "SID", "value": "old", "domain": ".google.com"}]',
+                default_name="Veo 1",
+            )
+            self.assertFalse(account_uses_saved_profile(acc))
+            self.assertEqual(acc.auth_mode_label, "Cookie (1)")
+
+            # Simulate user logging in with real Chrome Profile on that account
+            prof = Path(acc.profile_dir)
+            (prof / "Local State").write_text("{}", encoding="utf-8")
+            net_dir = prof / "Default" / "Network"
+            net_dir.mkdir(parents=True, exist_ok=True)
+            (net_dir / "Cookies").write_bytes(b"sqlite")
+
+            self.assertTrue(account_uses_saved_profile(acc))
+            self.assertEqual(acc.auth_mode_label, "Chrome Profile")
+
+            store.mark_profile_logged_in(acc.account_id)
+            updated = store.get(acc.account_id)
+            self.assertEqual(updated.auth_mode, "profile")
+            self.assertEqual(updated.cookies, [])
+            self.assertEqual(updated.status, "active")
+            self.assertEqual(updated.auth_mode_label, "Chrome Profile")
 
 
 class TestVeoFlowHelpersAndMedia(unittest.TestCase):
@@ -330,6 +424,13 @@ class TestVeoFlowStudioUI(unittest.TestCase):
 
             page._update_account_realtime_row(acc.account_id, "quota", "⛔ Hết tín dụng")
             self.assertEqual(st_item.background().color().name(), "#fee2e2")
+            self.assertIn("Hết tín dụng", page.viewing_status_label.text())
+
+            fake_login_thread = MagicMock()
+            fake_login_thread.isRunning.return_value = True
+            page._login_threads[acc.account_id] = fake_login_thread
+            self.assertEqual(page._running_login_account_names([acc]), ["Veo 1"])
+            page._login_threads.pop(acc.account_id, None)
 
             # Clear UI
             page._clear_ui()

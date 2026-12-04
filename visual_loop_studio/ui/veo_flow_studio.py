@@ -41,6 +41,7 @@ from auth.veo_flow_auth import (
     VEO_FLOW_START_URL,
     VeoFlowAccount,
     VeoFlowAccountStore,
+    account_uses_saved_profile,
     check_single_veo_flow_account,
     launch_manual_login_browser,
     profile_has_saved_session,
@@ -70,7 +71,7 @@ class AddVeoFlowAccountDialog(QDialog):
 
         hint = QLabel(
             "💡 Sau khi tạo tài khoản, bấm '🌐 Mở Chrome đăng nhập' để đăng nhập Google trực tiếp "
-            "trên trang labs.google/fx/vi/tools/flow (tránh bị Google chặn WebDriver). "
+            "trên trang flow.google.com (tránh bị Google chặn WebDriver). "
             "Hoặc bạn có thể dùng '+ Dán cookie' / '📄 File Cookie (.txt)'."
         )
         hint.setWordWrap(True)
@@ -114,8 +115,8 @@ class VeoFlowPasteCookieDialog(QDialog):
         layout.setSpacing(10)
 
         hint = QLabel(
-            "📋 Hướng dẫn: Đăng nhập vào Google Flow (labs.google/fx/vi/tools/flow) trên trình duyệt, "
-            "dùng extension (Cookie-Editor, J2Team…) xuất tất cả cookie (bao gồm cả .google.com và labs.google) "
+            "📋 Hướng dẫn: Đăng nhập vào Google Flow (flow.google.com) trên trình duyệt, "
+            "dùng extension (Cookie-Editor, J2Team…) xuất tất cả cookie (bao gồm cả .google.com và flow.google.com) "
             "dạng JSON rồi dán vào bên dưới."
         )
         hint.setWordWrap(True)
@@ -212,6 +213,13 @@ class VeoFlowInspectCookieDialog(QDialog):
         detail_view.setStyleSheet("font-family: Consolas, monospace; font-size: 11px;")
 
         lines = []
+        if account_uses_saved_profile(account):
+            has_sess = profile_has_saved_session(account.profile_dir)
+            lines.append(
+                "✔ Tài khoản này đang ưu tiên dùng Chrome Profile đã đăng nhập.\n"
+                f"Trạng thái file session trên ổ đĩa: {'Đã có cookie Chrome' if has_sess else 'Chưa đăng nhập'}.\n"
+                "(Mọi cookie JSON cũ bên dưới nếu còn sẽ được tự động bỏ qua khi chạy/kiểm tra.)\n"
+            )
         for idx, c in enumerate(account.cookies, 1):
             val = str(c.get("value", ""))
             masked = val if len(val) <= 24 else val[:16] + "..."
@@ -221,11 +229,7 @@ class VeoFlowInspectCookieDialog(QDialog):
                 f"    Value: {masked}\n"
             )
         if not lines:
-            has_sess = profile_has_saved_session(account.profile_dir)
-            lines.append(
-                "Tài khoản này đang dùng Chrome Profile.\n"
-                f"Trạng thái file session trên ổ đĩa: {'Đã có cookie Chrome' if has_sess else 'Chưa đăng nhập'}."
-            )
+            lines.append("Chưa có cookie hoặc phiên Chrome Profile.")
         detail_view.setPlainText("\n".join(lines))
         layout.addWidget(detail_view)
 
@@ -1005,6 +1009,7 @@ class VeoFlowStudioPage(QWidget):
             if item and item.data(Qt.UserRole) == account_id:
                 self._apply_row_styling(row, status_type, status_text)
                 break
+        self._update_viewing_status()
 
     def _on_header_section_clicked(self, logical_index: int) -> None:
         if logical_index == 2:
@@ -1089,19 +1094,29 @@ class VeoFlowStudioPage(QWidget):
         QMessageBox.information(
             self,
             "Đăng nhập Google Flow",
-            f"Trình duyệt Chrome đã mở với profile của '{account.name}'.\n\n"
+            f"Trình duyệt Chrome đã mở với profile riêng của '{account.name}'.\n\n"
             "1. Đăng nhập tài khoản Google và mở trang Google Flow bình thường.\n"
-            "2. ĐÓNG cửa sổ Chrome đó lại để lưu phiên trước khi bấm Bắt đầu farm.",
+            "2. ĐÓNG cửa sổ Chrome này trước khi bấm Bắt đầu farm (Chrome chỉ cho phép 1 cửa sổ giữ khóa thư mục Profile cùng lúc — đóng lại để luồng farm dùng lại đúng phiên vừa đăng nhập).",
         )
 
     def _on_manual_login_finished(self, account_id: str, has_session: bool, message: str) -> None:
         self._login_threads.pop(account_id, None)
+        acc = self.account_store.get(account_id)
+        acc_label = acc.name if acc else account_id
         if has_session:
-            self.account_store.update_status(account_id, "active", "Đã lưu phiên Chrome")
+            self.account_store.mark_profile_logged_in(account_id, "Đã lưu phiên Chrome Profile")
         else:
             self.account_store.update_status(account_id, "need_login", message)
         self._reload_accounts_table()
-        self._on_batch_log(f"ℹ [{account_id}]: {message}")
+        self._on_batch_log(f"ℹ [{acc_label}]: {message}")
+
+    def _running_login_account_names(self, accounts: list[VeoFlowAccount]) -> list[str]:
+        names: list[str] = []
+        for acc in accounts:
+            thread = self._login_threads.get(acc.account_id)
+            if thread is not None and thread.isRunning():
+                names.append(acc.name or acc.account_id)
+        return names
 
     def _import_cookie_files(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(self, "Chọn file Cookie (.txt, .json)", "", "Cookie files (*.txt *.json);;All files (*.*)")
@@ -1174,6 +1189,15 @@ class VeoFlowStudioPage(QWidget):
         acc = self.account_store.get(acc_id) if acc_id else None
         if not acc:
             return
+        open_logins = self._running_login_account_names([acc])
+        if open_logins:
+            QMessageBox.warning(
+                self,
+                "Chrome đăng nhập đang mở",
+                f"Tài khoản {', '.join(open_logins)} đang mở cửa sổ Chrome đăng nhập.\n\n"
+                "Hãy đăng nhập xong và ĐÓNG cửa sổ Chrome đó trước để lưu session xuống ổ đĩa rồi bấm Kiểm tra.",
+            )
+            return
         self.btn_check_account.setEnabled(False)
         self.btn_check_all.setEnabled(False)
         self.viewing_status_label.setText("🔄 Đang kiểm tra…")
@@ -1191,6 +1215,15 @@ class VeoFlowStudioPage(QWidget):
         accounts = self.account_store.all()
         if not accounts:
             QMessageBox.information(self, "Chưa có tài khoản", "Hãy thêm tài khoản Veo 3 trước.")
+            return
+        open_logins = self._running_login_account_names(accounts)
+        if open_logins:
+            QMessageBox.warning(
+                self,
+                "Chrome đăng nhập đang mở",
+                f"Tài khoản {', '.join(open_logins)} đang mở cửa sổ Chrome đăng nhập.\n\n"
+                "Hãy đóng cửa sổ Chrome đăng nhập trước để lưu cookie rồi bấm Kiểm tra tất cả.",
+            )
             return
         self.btn_check_account.setEnabled(False)
         self.btn_check_all.setEnabled(False)
@@ -1295,6 +1328,15 @@ class VeoFlowStudioPage(QWidget):
         active_accounts = self._get_enabled_accounts()
         if not active_accounts:
             QMessageBox.warning(self, "Chưa chọn tài khoản", "Hãy tick ít nhất 1 tài khoản Veo 3 để chạy.")
+            return
+        open_logins = self._running_login_account_names(active_accounts)
+        if open_logins:
+            QMessageBox.warning(
+                self,
+                "Chrome đăng nhập đang mở",
+                f"Tài khoản {', '.join(open_logins)} vẫn đang mở cửa sổ Chrome đăng nhập.\n\n"
+                "Hãy đóng cửa sổ Chrome đăng nhập trước để Chrome lưu cookie hoàn chỉnh, tránh xung đột khóa Profile rồi bấm Bắt đầu farm.",
+            )
             return
 
         lines = parse_prompt_lines(self.prompt.toPlainText())

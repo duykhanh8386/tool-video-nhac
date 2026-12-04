@@ -20,12 +20,14 @@ from PySide6.QtCore import QThread, Signal
 from auth.veo_flow_auth import (
     VEO_FLOW_START_URL,
     VeoFlowAccount,
-    check_veo_flow_login_status,
+    _cookies_target_flow_google_com_only,
+    account_uses_saved_profile,
     clean_chrome_profile_locks,
     create_veo_flow_chrome_driver,
-    extract_email_from_flow_page,
     inject_veo_flow_cookies,
+    is_veo_flow_host,
     profile_has_saved_session,
+    wait_for_veo_flow_login,
 )
 from render.ffprobe import probe_media
 from utils.paths import CACHE_DIR
@@ -290,7 +292,7 @@ def ensure_flow_project_workspace(
     """Ensure the browser is inside an active Google Flow project workspace with composer visible."""
     log_cb = log_cb or (lambda _m: None)
     cur_url = str(getattr(driver, "current_url", "") or "")
-    if "labs.google" not in cur_url.lower() and "flow.google" not in cur_url.lower():
+    if not is_veo_flow_host(cur_url):
         driver.get(start_url or VEO_FLOW_START_URL)
         time.sleep(3.0)
 
@@ -300,7 +302,7 @@ def ensure_flow_project_workspace(
 
     # Try clicking "Dự án mới" / "New project" / "Create with Flow" if on Flow landing page
     click_project_script = """
-        const targets = ['dự án mới', 'new project', 'create with flow', 'tạo bằng flow', 'start creating'];
+        const targets = ['tạo dự án', 'dự án mới', 'new project', 'create with flow', 'tạo bằng flow', 'start creating'];
         const els = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(el => {
             const r = el.getBoundingClientRect();
             return r.width > 0 && r.height > 0;
@@ -340,8 +342,11 @@ def _open_settings_popover(driver: Any) -> bool:
             const r = el.getBoundingClientRect();
             return r.width > 0 && r.height > 0;
         });
-        const texts = btns.map(b => (b.innerText || '').trim().toLowerCase());
-        return texts.some(t => t === '16:9' || t === '9:16') && texts.some(t => t === 'x1' || t === 'x2' || t === 'x4');
+        const texts = btns.map(b => (b.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase());
+        return (
+            texts.some(t => /(^|\\s)16:9(\\s|$)/.test(t) || /(^|\\s)9:16(\\s|$)/.test(t)) &&
+            texts.some(t => /(^|\\s)x[1-4](\\s|$)/.test(t))
+        );
     """
     try:
         if driver.execute_script(check_open_js):
@@ -360,7 +365,7 @@ def _open_settings_popover(driver: Any) -> bool:
             const txt = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')).toLowerCase();
             return (
                 (txt.includes('video') || txt.includes('hình ảnh') || txt.includes('image')) &&
-                (txt.includes('veo') || txt.includes('720p') || txt.includes('1080p') || txt.includes('giây') || /x[1-4]\\b/.test(txt))
+                (txt.includes('veo') || txt.includes('720p') || txt.includes('1080p') || txt.includes('giây') || txt.includes('sec') || /\\b[468]s\\b/.test(txt) || /x[1-4]\\b/.test(txt))
             ) || (txt.includes('tune') || txt.includes('settings') || txt.includes('cài đặt'));
         });
         if (pill) {
@@ -383,6 +388,19 @@ def _click_exact_option(driver: Any, labels: tuple[str, ...]) -> str:
     """Click the first visible button/tab matching any exact or clean text label inside the popover."""
     script = """
         const targets = arguments[0].map(s => s.toLowerCase().trim());
+        const cleanLabel = (el) => {
+            try {
+                const clone = el.cloneNode(true);
+                clone.querySelectorAll('.material-icons, .material-symbols-outlined, .material-symbols-rounded, .google-symbols, svg').forEach(n => n.remove());
+                return (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+            } catch (e) {
+                return (el.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+            }
+        };
+        const isSummaryPill = (txt) => (
+            (txt.includes('720p') || txt.includes('1080p')) &&
+            (txt.includes('·') || txt.includes('giây') || /\\bx[1-4]\\b/.test(txt))
+        );
         const els = Array.from(document.querySelectorAll('button, [role="tab"], [role="button"], [role="option"], [role="menuitem"]'))
             .filter(el => {
                 if (el.closest('aside, nav')) return false;
@@ -391,22 +409,27 @@ def _click_exact_option(driver: Any, labels: tuple[str, ...]) -> str:
             });
         for (const t of targets) {
             const exact = els.find(el => {
-                const raw = (el.innerText || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-                return raw === t;
+                const full = cleanLabel(el);
+                if (isSummaryPill(full)) return false;
+                const aria = (el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                if (full === t || aria === t) return true;
+                const lines = (el.innerText || '').split(/\\r?\\n/).map(s => s.trim().toLowerCase()).filter(Boolean);
+                return lines.some(line => line === t);
             });
             if (exact) {
                 exact.click();
-                return (exact.innerText || t).trim();
+                return (cleanLabel(exact) || exact.innerText || t).trim();
             }
         }
         for (const t of targets) {
             const partial = els.find(el => {
-                const raw = (el.innerText || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                const raw = cleanLabel(el) || (el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                if (!raw || isSummaryPill(raw)) return false;
                 return raw.includes(t) && raw.length <= t.length + 18;
             });
             if (partial) {
                 partial.click();
-                return (partial.innerText || t).trim();
+                return (cleanLabel(partial) || partial.innerText || t).trim();
             }
         }
         return '';
@@ -1350,18 +1373,26 @@ class VeoFlowBatchRunnerThread(QThread):
 
                 CACHE_DIR.mkdir(parents=True, exist_ok=True)
                 temp_dl_dir = Path(tempfile.mkdtemp(prefix=f"veo_w{worker_id}_", dir=CACHE_DIR))
-                if acc.cookies:
-                    worker_profile = temp_dl_dir / "cookie_profile"
-                    worker_profile.mkdir(parents=True, exist_ok=True)
-                else:
+                use_saved_profile = account_uses_saved_profile(acc)
+                if use_saved_profile:
                     worker_profile = Path(acc.profile_dir).resolve()
                     clean_chrome_profile_locks(worker_profile)
+                else:
+                    worker_profile = temp_dl_dir / "cookie_profile"
+                    worker_profile.mkdir(parents=True, exist_ok=True)
 
                 driver = None
                 account_done_videos = 0
                 account_ended_cleanly = True
                 try:
-                    if not acc.cookies and not profile_has_saved_session(worker_profile):
+                    if use_saved_profile and not profile_has_saved_session(worker_profile):
+                        if acc.cookies:
+                            use_saved_profile = False
+                            worker_profile = temp_dl_dir / "cookie_profile"
+                            worker_profile.mkdir(parents=True, exist_ok=True)
+                        else:
+                            raise VeoSessionExpiredError("Tài khoản chưa có cookie hoặc phiên Chrome đăng nhập Google.")
+                    elif not use_saved_profile and not acc.cookies:
                         raise VeoSessionExpiredError("Tài khoản chưa có cookie hoặc phiên Chrome đăng nhập Google.")
 
                     driver = create_veo_flow_chrome_driver(
@@ -1372,16 +1403,36 @@ class VeoFlowBatchRunnerThread(QThread):
                     driver.set_page_load_timeout(45)
 
                     start_url = self.settings.start_url or VEO_FLOW_START_URL
-                    if acc.cookies:
+                    if use_saved_profile:
+                        self.worker_status_signal.emit(worker_id, f"Mở Chrome Profile [{acc.name}]...")
+                        self.log_signal.emit(f"⚙ [{tag}]: Đang mở Chrome Profile đã đăng nhập của {acc.name}...")
+                        driver.get(start_url)
+                    else:
                         self.worker_status_signal.emit(worker_id, "Nạp cookie...")
                         inject_veo_flow_cookies(driver, acc.cookies, target_url=start_url)
-                        time.sleep(2.5)
-                    else:
-                        self.worker_status_signal.emit(worker_id, "Mở Google Flow...")
-                        driver.get(start_url)
-                        time.sleep(3.0)
 
-                    is_ok, detected_email, status_msg = check_veo_flow_login_status(driver)
+                    is_ok, detected_email, status_msg = wait_for_veo_flow_login(
+                        driver,
+                        timeout=18.0,
+                        cancel_check=lambda: self._stopped,
+                    )
+                    if (
+                        not is_ok
+                        and not self._stopped
+                        and not use_saved_profile
+                        and acc.cookies
+                        and _cookies_target_flow_google_com_only(acc.cookies)
+                        and "labs.google" in start_url.lower()
+                    ):
+                        driver.get("https://flow.google.com/")
+                        is_ok, found_email2, status_msg = wait_for_veo_flow_login(
+                            driver,
+                            timeout=12.0,
+                            cancel_check=lambda: self._stopped,
+                        )
+                        if found_email2:
+                            detected_email = found_email2
+
                     if detected_email and not acc.email:
                         acc.email = detected_email
                         self.account_email_found_signal.emit(acc.account_id, detected_email)
