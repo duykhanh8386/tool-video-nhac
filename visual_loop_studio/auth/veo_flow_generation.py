@@ -57,6 +57,7 @@ class VeoFlowSettings:
     target_resolution: str = "1080p"  # "1080p" | "720p"
     ensure_1080p_ffmpeg: bool = True
     style_suffix: str = ""
+    pipeline_size: int = 5
     generation_timeout: float = 900.0
     download_timeout: float = 240.0
     ffmpeg_path: str = "ffmpeg"
@@ -154,6 +155,28 @@ def is_veo_quota_exhausted(text: str) -> bool:
         "nâng cấp gói",
     )
     return any(m in cleaned for m in markers)
+
+
+def is_veo_queue_full_error(text: str) -> bool:
+    """Detect temporary Google Flow concurrent generation slot limits (not credit exhaustion)."""
+    if not text:
+        return False
+    lower = text.lower()
+    markers = (
+        "too many concurrent",
+        "concurrent generation",
+        "queue is full",
+        "hàng đợi đầy",
+        "tối đa",
+        "generation limit",
+        "wait for current",
+        "đợi video hiện tại",
+        "chờ tạo xong",
+        "too many videos at once",
+        "quá nhiều video cùng lúc",
+        "please wait until",
+    )
+    return any(m in lower for m in markers)
 
 
 def is_veo_policy_error(text: str) -> bool:
@@ -1125,28 +1148,235 @@ def submit_flow_prompt(driver: Any) -> bool:
     return False
 
 
-def snapshot_flow_videos(driver: Any) -> list[dict[str, Any]]:
-    """Capture current video elements/cards in Flow workspace with stable keys."""
+def _wait_composer_cleared(driver: Any, timeout: float = 2.5) -> None:
+    """Wait briefly until the Flow prompt composer clears after submit so sequential submits never concatenate."""
     script = """
-        const videos = Array.from(document.querySelectorAll('video'));
+        const isSidebar = el => !!el.closest('aside, nav, header');
+        const cands = Array.from(document.querySelectorAll('textarea, [contenteditable="true"][role="textbox"], [contenteditable="true"]'))
+            .filter(el => !isSidebar(el) && el.getBoundingClientRect().width > 60);
+        if (!cands.length) return true;
+        const el = cands[cands.length - 1];
+        const cur = (el.value !== undefined ? el.value : (el.innerText || '')).trim();
+        return cur.length === 0;
+    """
+    deadline = time.monotonic() + max(0.2, float(timeout))
+    while time.monotonic() < deadline:
+        try:
+            if driver.execute_script(script):
+                return
+        except Exception:
+            return
+        time.sleep(0.2)
+
+
+def _mark_video_card_downloaded(driver: Any, video_item: dict[str, Any]) -> None:
+    """Mark the downloaded card in-DOM so future snapshot polls never re-download it."""
+    script = """
+        const targetSrc = String(arguments[0] || '');
+        const targetImg = String(arguments[1] || '');
+        const targetCardId = String(arguments[2] || '');
+        const stampCard = (el) => {
+            if (!el) return;
+            let card = el.closest('[data-media-id], [data-tile-id], [data-id], [data-item-id], article, li') || el.parentElement;
+            for (let i = 0; i < 6 && card && !['MAIN', 'BODY', 'SECTION'].includes(card.tagName); i++) {
+                const mediaCount = card.querySelectorAll('video, img').length;
+                if (mediaCount <= 2) {
+                    card.dataset.vlsVeoDownloaded = '1';
+                    if (card.parentElement && card.parentElement.querySelectorAll('video, img').length > 2) {
+                        break;
+                    }
+                }
+                card = card.parentElement;
+            }
+            if (el.dataset) el.dataset.vlsVeoDownloaded = '1';
+        };
+        if (targetSrc) {
+            const v = Array.from(document.querySelectorAll('video')).find(x => (x.currentSrc || x.src || '').trim() === targetSrc);
+            if (v) { stampCard(v); return true; }
+        }
+        if (targetImg) {
+            const im = Array.from(document.querySelectorAll('img')).find(x => (x.currentSrc || x.src || '').trim() === targetImg);
+            if (im) { stampCard(im); return true; }
+        }
+        if (targetCardId) {
+            const c = Array.from(document.querySelectorAll('[data-media-id], [data-tile-id], [data-id], [data-item-id], [id], a[href]')).find(
+                x => (x.getAttribute('data-media-id') || x.getAttribute('data-tile-id') || x.getAttribute('data-id') || x.getAttribute('data-item-id') || x.getAttribute('id') || x.getAttribute('href') || '') === targetCardId
+            );
+            if (c) { stampCard(c); return true; }
+        }
+        return false;
+    """
+    try:
+        driver.execute_script(
+            script,
+            str(video_item.get("resolved_src") or video_item.get("src") or ""),
+            str(video_item.get("img_src") or ""),
+            str(video_item.get("card_id") or ""),
+        )
+    except Exception:
+        pass
+
+
+def _is_video_item_ready(item: dict[str, Any]) -> bool:
+    """Return True if a Flow media card snapshot represents a finished downloadable video or tile."""
+    if not isinstance(item, dict) or not str(item.get("key") or "").strip():
+        return False
+    return bool(
+        str(item.get("src") or "").strip()
+        or str(item.get("img_src") or "").strip()
+        or str(item.get("poster") or "").strip()
+        or item.get("kind") == "tile"
+    )
+
+
+def _video_item_identifiers(item: dict[str, Any]) -> set[str]:
+    """Return all stable identifiers associated with a Flow video/tile item."""
+    if not isinstance(item, dict):
+        return set()
+    ids: set[str] = set()
+    for field_name in ("key", "src", "resolved_src", "img_src", "poster", "card_id"):
+        val = str(item.get(field_name) or "").strip()
+        if val:
+            ids.add(val)
+    return ids
+
+
+def snapshot_flow_videos(driver: Any) -> list[dict[str, Any]]:
+    """Capture completed video elements and thumbnail tiles in Flow workspace with stable keys."""
+    script = """
+        const isSidebar = el => !!el.closest('aside, nav, header, .settings-content');
+        const isVis = el => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const findCard = (el) => {
+            let cur = el.parentElement;
+            let best = el.parentElement || el;
+            for (let i = 0; i < 6 && cur && !['MAIN', 'BODY'].includes(cur.tagName); i++) {
+                const bigMedias = Array.from(cur.querySelectorAll('video, img')).filter(m => {
+                    const r = m.getBoundingClientRect();
+                    return r.width >= 100 && r.height >= 60;
+                });
+                if (bigMedias.length > 1) break;
+                best = cur;
+                cur = cur.parentElement;
+            }
+            return best;
+        };
+        const isCardBusyOrFailed = (card) => {
+            if (!card) return false;
+            if (card.dataset && card.dataset.vlsVeoDownloaded === '1') return true;
+            const busyEl = card.querySelector('mat-spinner, mat-progress-spinner, [role="progressbar"], .animate-spin, svg.animate-spin');
+            if (busyEl && isVis(busyEl)) return true;
+            const txt = (card.innerText || '').toLowerCase();
+            if (/\\b\\d{1,3}%\\b/.test(txt)) return true;
+            if (/đang tạo|generating|trong hàng đợi|queued|đang xử lý|đang kết xuất|failed|thất bại|không thể tạo|unable to generate/.test(txt)) {
+                return true;
+            }
+            return false;
+        };
+        const cardMeta = (card, mediaEl) => {
+            const cardId = (card && (
+                card.getAttribute('data-media-id') ||
+                card.getAttribute('data-tile-id') ||
+                card.getAttribute('data-id') ||
+                card.getAttribute('data-item-id') ||
+                card.getAttribute('id') ||
+                (card.querySelector('a[href]') ? card.querySelector('a[href]').getAttribute('href') : '')
+            )) || '';
+            let hint = (
+                (mediaEl && (mediaEl.getAttribute('aria-label') || mediaEl.getAttribute('alt') || mediaEl.getAttribute('title'))) ||
+                (card && (card.getAttribute('aria-label') || card.getAttribute('title'))) ||
+                ''
+            ).trim();
+            if (!hint && card) {
+                const imgInside = card.querySelector('img[alt]');
+                if (imgInside && imgInside.getAttribute('alt')) hint = imgInside.getAttribute('alt').trim();
+            }
+            if (!hint && card) {
+                try {
+                    const clone = card.cloneNode(true);
+                    clone.querySelectorAll('mat-icon, .mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded, .google-symbols, svg, button').forEach(n => n.remove());
+                    const rawTxt = (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (rawTxt.length >= 6 && rawTxt.length <= 240) hint = rawTxt;
+                } catch (e) {}
+            }
+            return { cardId, hint };
+        };
+
         const out = [];
-        videos.forEach((v, idx) => {
+        const seenCards = new Set();
+
+        // Pass 1: mounted <video> elements
+        Array.from(document.querySelectorAll('video')).forEach((v) => {
+            if (isSidebar(v) || !isVis(v)) return;
             const r = v.getBoundingClientRect();
+            if (r.width < 80 || r.height < 45) return;
+            if (v.dataset && v.dataset.vlsVeoDownloaded === '1') return;
+            const card = findCard(v);
+            if (card) seenCards.add(card);
+            if (isCardBusyOrFailed(card)) return;
             const src = (v.currentSrc || v.src || (v.querySelector('source') ? v.querySelector('source').src : '') || '').trim();
             const poster = (v.getAttribute('poster') || '').trim();
-            const card = v.closest('[data-testid], [data-index], article, li, div');
-            const cardId = (card && (card.getAttribute('data-id') || card.getAttribute('id') || card.getAttribute('data-index'))) || '';
-            const key = src || cardId || ('video_' + idx + '_' + poster);
+            const siblingImg = card ? card.querySelector('img') : null;
+            const imgSrc = siblingImg ? (siblingImg.currentSrc || siblingImg.src || '').trim() : '';
+            const meta = cardMeta(card, v);
+            const key = src || meta.cardId || poster || imgSrc || ('video_' + out.length + '_' + Math.round(r.width) + 'x' + Math.round(r.height));
             out.push({
-                index: idx,
+                index: out.length,
+                kind: 'video',
                 key: key,
                 src: src,
+                img_src: imgSrc,
                 poster: poster,
+                card_id: meta.cardId,
+                prompt_hint: meta.hint,
                 ready_state: Number(v.readyState || 0),
                 width: Number(v.videoWidth || r.width || 0),
                 height: Number(v.videoHeight || r.height || 0)
             });
         });
+
+        // Pass 2: completed video thumbnail tiles before hover mounts <video>
+        Array.from(document.querySelectorAll('img')).forEach((img) => {
+            if (isSidebar(img) || !isVis(img)) return;
+            const r = img.getBoundingClientRect();
+            if (r.width < 140 || r.height < 80) return;
+            if (!img.complete || (img.naturalWidth || 0) <= 100) return;
+            const altLow = (img.getAttribute('alt') || '').toLowerCase();
+            const srcStr = (img.currentSrc || img.src || '').trim();
+            if (!srcStr || altLow.includes('avatar') || altLow.includes('profile') || srcStr.includes('/a/')) return;
+            if (img.dataset && img.dataset.vlsVeoDownloaded === '1') return;
+
+            const card = findCard(img);
+            if (card && seenCards.has(card)) return;
+            if (isCardBusyOrFailed(card)) return;
+            if (card) {
+                const hasTileCue = Boolean(
+                    card.querySelector('mat-icon, svg, button, a[href], [role="button"]') ||
+                    card.closest('main, [class*="grid" i], [class*="gallery" i]')
+                );
+                if (!hasTileCue) return;
+                seenCards.add(card);
+            }
+            const meta = cardMeta(card, img);
+            const key = meta.cardId || srcStr;
+            out.push({
+                index: out.length,
+                kind: 'tile',
+                key: key,
+                src: '',
+                img_src: srcStr,
+                poster: '',
+                card_id: meta.cardId,
+                prompt_hint: meta.hint,
+                ready_state: 4,
+                width: Number(img.naturalWidth || r.width || 0),
+                height: Number(img.naturalHeight || r.height || 0)
+            });
+        });
+
         return out;
     """
     try:
@@ -1202,6 +1432,8 @@ def check_flow_page_errors(driver: Any) -> tuple[str, str]:
     script = """
         const selectors = [
             '[role="alert"]',
+            'mat-snack-bar-container',
+            '.mdc-snackbar',
             '[data-sonner-toast]',
             '[data-testid*="error" i]',
             '[data-testid*="toast" i]',
@@ -1232,6 +1464,9 @@ def check_flow_page_errors(driver: Any) -> tuple[str, str]:
     combined = f"{alerts_text}\n{body_text}".strip()
     if is_veo_session_expired(cur_url, body_text):
         return "session", "Phiên Google Flow đã hết hạn hoặc bị đăng xuất."
+    if alerts_text and is_veo_queue_full_error(alerts_text):
+        snippet = alerts_text.strip().splitlines()[0][:140]
+        return "queue_full", snippet
     if is_veo_quota_exhausted(combined):
         snippet = (alerts_text or combined).strip().splitlines()[0][:140]
         return "quota", f"Tài khoản hết tín dụng / chạm giới hạn Veo: {snippet}"
@@ -1273,7 +1508,7 @@ def wait_for_flow_videos_ready(
         all_videos = snapshot_flow_videos(driver)
         new_ready = [
             v for v in all_videos
-            if v.get("key") and v["key"] not in baseline_keys and str(v.get("src") or "").strip()
+            if _is_video_item_ready(v) and not (baseline_keys & _video_item_identifiers(v))
         ]
 
         generating, gen_hint = is_flow_generating(driver)
@@ -1302,7 +1537,7 @@ def wait_for_flow_videos_ready(
     all_videos = snapshot_flow_videos(driver)
     partial_ready = [
         v for v in all_videos
-        if v.get("key") and v["key"] not in baseline_keys and str(v.get("src") or "").strip()
+        if _is_video_item_ready(v) and not (baseline_keys & _video_item_identifiers(v))
     ]
     if partial_ready:
         log_cb(f"⚠ Hết thời gian chờ đủ {needed} video, tải {len(partial_ready)} video đã xong.")
@@ -1360,6 +1595,183 @@ def _download_via_requests(src_url: str, driver: Any, dest_file: Path) -> Path |
     return None
 
 
+def _locate_target_media_element(driver: Any, video_item: dict[str, Any]) -> Any:
+    """Locate the target `<video>`, tile `<img>`, or card WebElement corresponding to `video_item`."""
+    script = """
+        const targetSrc = String(arguments[0] || '');
+        const targetImg = String(arguments[1] || '');
+        const targetPoster = String(arguments[2] || '');
+        const targetCardId = String(arguments[3] || '');
+        const targetIdx = Number(arguments[4] || 0);
+        const isVis = (el) => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const isSidebar = (el) => !!el.closest('aside, nav, header, .settings-content');
+
+        const videos = Array.from(document.querySelectorAll('video')).filter(v => !isSidebar(v) && isVis(v));
+        if (targetSrc) {
+            const bySrc = videos.find(v => (v.currentSrc || v.src || (v.querySelector('source') ? v.querySelector('source').src : '') || '').trim() === targetSrc);
+            if (bySrc) return bySrc;
+        }
+        const imgs = Array.from(document.querySelectorAll('img')).filter(im => !isSidebar(im) && isVis(im) && im.getBoundingClientRect().width >= 140);
+        if (targetImg) {
+            const byImg = imgs.find(im => (im.currentSrc || im.src || '').trim() === targetImg);
+            if (byImg) return byImg;
+        }
+        if (targetPoster) {
+            const byPoster = videos.find(v => (v.getAttribute('poster') || '').trim() === targetPoster);
+            if (byPoster) return byPoster;
+        }
+        if (targetCardId) {
+            const card = Array.from(document.querySelectorAll('[data-media-id], [data-tile-id], [data-id], [data-item-id], [id], a[href]')).find(
+                x => !isSidebar(x) && (x.getAttribute('data-media-id') || x.getAttribute('data-tile-id') || x.getAttribute('data-id') || x.getAttribute('data-item-id') || x.getAttribute('id') || x.getAttribute('href') || '') === targetCardId
+            );
+            if (card && isVis(card)) return card.querySelector('video, img') || card;
+        }
+        const combined = [...videos, ...imgs];
+        if (combined[targetIdx]) return combined[targetIdx];
+        return combined.length ? combined[combined.length - 1] : null;
+    """
+    try:
+        el = driver.execute_script(
+            script,
+            str(video_item.get("src") or ""),
+            str(video_item.get("img_src") or ""),
+            str(video_item.get("poster") or ""),
+            str(video_item.get("card_id") or ""),
+            int(video_item.get("index") or 0),
+        )
+        return el if el and hasattr(el, "tag_name") else None
+    except Exception:
+        return None
+
+
+def _has_open_menu_overlay(driver: Any) -> bool:
+    """Return True if an Angular Material / ARIA popup menu with items is currently open."""
+    script = """
+        const items = Array.from(document.querySelectorAll(
+            '.cdk-overlay-container [role="menuitem"], .cdk-overlay-container .mat-mdc-menu-item, [role="menu"] button, [role="menu"] [role="menuitem"]'
+        ));
+        return items.some(el => {
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        });
+    """
+    try:
+        return bool(driver.execute_script(script))
+    except Exception:
+        return False
+
+
+def _click_menu_option(
+    driver: Any,
+    labels: tuple[str, ...],
+    icon_cues: tuple[str, ...] = (),
+) -> tuple[str, bool]:
+    """Click an open menu option inside `.cdk-overlay-container` / `[role="menu"]`.
+
+    Returns `(clicked_label, is_submenu_trigger)`.
+    """
+    script = """
+        const targets = arguments[0].map(s => s.toLowerCase().trim());
+        const iconTargets = arguments[1].map(s => s.toLowerCase().trim());
+        const isVis = (el) => {
+            if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const cleanLabel = (el) => {
+            try {
+                const clone = el.cloneNode(true);
+                clone.querySelectorAll('mat-icon, .mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded, .google-symbols, svg').forEach(n => n.remove());
+                return (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+            } catch (e) {
+                return (el.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+            }
+        };
+        const iconText = (el) => Array.from(el.querySelectorAll('mat-icon, .mat-icon, .google-symbols'))
+            .map(n => (n.innerText || n.textContent || '').trim().toLowerCase())
+            .join(' ');
+        const isSummaryPill = (txt) => (
+            (txt.includes('720p') || txt.includes('1080p')) &&
+            (txt.includes('·') || txt.includes('giây') || /\\bx[1-4]\\b/.test(txt))
+        );
+
+        let opts = Array.from(document.querySelectorAll(
+            '.cdk-overlay-container [role="menuitem"], .cdk-overlay-container .mat-mdc-menu-item, .cdk-overlay-container [role="option"], [role="menu"] button, [role="menu"] [role="menuitem"], [role="menu"] a'
+        )).filter(isVis);
+
+        for (const t of targets) {
+            const exact = opts.find(el => {
+                const full = cleanLabel(el);
+                if (isSummaryPill(full)) return false;
+                const aria = (el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                return full === t || aria === t;
+            });
+            if (exact) {
+                const hasSub = exact.getAttribute('aria-haspopup') === 'menu' || exact.classList.contains('mat-mdc-menu-submenu-trigger');
+                exact.scrollIntoView({block: 'center'});
+                try { exact.dispatchEvent(new MouseEvent('mouseenter', {bubbles: true})); } catch (e) {}
+                exact.click();
+                return [cleanLabel(exact) || t, hasSub];
+            }
+        }
+        for (const t of targets) {
+            const partial = opts.find(el => {
+                const full = cleanLabel(el);
+                const aria = (el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                const iTxt = iconText(el);
+                if (isSummaryPill(full)) return false;
+                if (full.includes(t) && full.length <= t.length + 24) return true;
+                if (aria.includes(t) && aria.length <= t.length + 24) return true;
+                return iconTargets.some(ic => iTxt.includes(ic));
+            });
+            if (partial) {
+                const hasSub = partial.getAttribute('aria-haspopup') === 'menu' || partial.classList.contains('mat-mdc-menu-submenu-trigger');
+                partial.scrollIntoView({block: 'center'});
+                try { partial.dispatchEvent(new MouseEvent('mouseenter', {bubbles: true})); } catch (e) {}
+                partial.click();
+                return [cleanLabel(partial) || t, hasSub];
+            }
+        }
+        return ['', false];
+    """
+    try:
+        res = driver.execute_script(script, list(labels), list(icon_cues))
+        if isinstance(res, (list, tuple)) and len(res) >= 2:
+            return str(res[0] or ""), bool(res[1])
+    except Exception:
+        pass
+    return "", False
+
+
+def _dismiss_flow_overlays(driver: Any) -> None:
+    """Close any open popup menu, CDK overlay, or preview modal cleanly."""
+    try:
+        driver.execute_script("""
+            const backdrops = Array.from(document.querySelectorAll('.cdk-overlay-backdrop.cdk-overlay-backdrop-showing'));
+            if (backdrops.length) {
+                backdrops.forEach(b => { try { b.click(); } catch (e) {} });
+                return true;
+            }
+            const closeBtns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(b => {
+                const r = b.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) return false;
+                const l = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')).replace(/\\s+/g, ' ').trim().toLowerCase();
+                return l === 'close' || l === 'đóng' || l === 'arrow_back' || l === 'back' || l === 'quay lại';
+            });
+            if (closeBtns.length) {
+                closeBtns[0].click();
+                return true;
+            }
+            return false;
+        """)
+    except Exception:
+        pass
+
+
 def download_flow_video_1080p(
     driver: Any,
     video_item: dict[str, Any],
@@ -1370,7 +1782,7 @@ def download_flow_video_1080p(
     cancel_check: Callable[[], bool] | None = None,
     log_cb: Callable[[str], None] | None = None,
 ) -> Path:
-    """Trigger Google Flow UI download (preferring 1080p upscale option) and wait for file completion."""
+    """Trigger Google Flow download (hover + right-click context menu or hover button) preferring 1080p."""
     cancel_check = cancel_check or (lambda: False)
     log_cb = log_cb or (lambda _m: None)
     dl_dir = Path(download_dir).resolve()
@@ -1385,70 +1797,214 @@ def download_flow_video_1080p(
 
     before_files = set(dl_dir.iterdir())
     target_src = str(video_item.get("src") or "")
+    target_img = str(video_item.get("img_src") or "")
+    target_poster = str(video_item.get("poster") or "")
+    target_card_id = str(video_item.get("card_id") or "")
     target_idx = int(video_item.get("index") or 0)
     want_1080 = "1080" in str(target_resolution or "1080p")
+    res_labels = (
+        ("đã nâng cấp (1080p)", "upscaled (1080p)", "1080p", "nâng cấp lên 1080p", "upscale to 1080p", "720p", "kích thước gốc", "original")
+        if want_1080
+        else ("720p", "kích thước gốc", "original", "1080p")
+    )
 
-    # 1. Hover card and click Download button belonging to this video card
-    click_card_dl_js = """
-        const targetSrc = arguments[0];
-        const targetIdx = arguments[1];
-        const videos = Array.from(document.querySelectorAll('video'));
-        let targetVideo = videos.find(v => (v.currentSrc || v.src || '').trim() === targetSrc && targetSrc);
-        if (!targetVideo && videos[targetIdx]) targetVideo = videos[targetIdx];
-        if (!targetVideo && videos.length) targetVideo = videos[videos.length - 1];
-        if (!targetVideo) return 'no_video';
-
-        targetVideo.scrollIntoView({block: 'center'});
-        targetVideo.dispatchEvent(new MouseEvent('mouseover', {bubbles: true}));
-        targetVideo.dispatchEvent(new MouseEvent('mouseenter', {bubbles: true}));
-
-        let card = targetVideo.parentElement;
-        for (let i = 0; i < 6 && card; i++) {
-            card.dispatchEvent(new MouseEvent('mouseover', {bubbles: true}));
-            const btns = Array.from(card.querySelectorAll('button, a, [role="button"]')).filter(b => {
-                const label = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
-                return label.includes('download') || label.includes('tải xuống') || label.includes('more_vert');
-            });
-            const dl = btns.find(b => {
-                const label = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
-                return label.includes('download') || label.includes('tải xuống');
-            });
-            if (dl) {
-                dl.click();
-                return 'clicked_download';
-            }
-            const more = btns.find(b => ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')).toLowerCase().includes('more_vert'));
-            if (more) {
-                more.click();
-                return 'clicked_more';
-            }
-            card = card.parentElement;
-        }
-        return 'no_btn';
-    """
-    try:
-        step1_res = str(driver.execute_script(click_card_dl_js, target_src, target_idx) or "")
-    except Exception:
-        step1_res = ""
-
+    step1_res = ""
     opened_modal = False
-    if step1_res == "no_btn":
-        open_modal_js = """
-            const targetSrc = arguments[0];
-            const targetIdx = arguments[1];
-            const videos = Array.from(document.querySelectorAll('video'));
-            let targetVideo = videos.find(v => (v.currentSrc || v.src || '').trim() === targetSrc && targetSrc);
-            if (!targetVideo && videos[targetIdx]) targetVideo = videos[targetIdx];
-            if (!targetVideo && videos.length) targetVideo = videos[videos.length - 1];
-            if (!targetVideo) return false;
-            targetVideo.scrollIntoView({block: 'center'});
-            targetVideo.click();
-            return true;
-        """
-        try:
-            if driver.execute_script(open_modal_js, target_src, target_idx):
-                opened_modal = True
-                time.sleep(0.6)
+    opened_context_menu = False
+    resolved_src = target_src
+
+    try:
+        # Step 1A: Real hover + right-click (context_click) directly on the video/tile card!
+        target_el = _locate_target_media_element(driver, video_item)
+        if target_el is not None:
+            try:
+                driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", target_el)
+                time.sleep(0.15)
+            except Exception:
+                pass
+            try:
+                from selenium.webdriver.common.action_chains import ActionChains
+
+                ActionChains(driver).move_to_element(target_el).pause(0.25).context_click(target_el).perform()
+                time.sleep(0.45)
+                opened_context_menu = _has_open_menu_overlay(driver)
+            except Exception:
+                pass
+
+        # JS contextmenu fallback when ActionChains didn't open the menu (or for mock tests)
+        if not opened_context_menu:
+            js_ctx_script = """
+                const targetSrc = String(arguments[0] || '');
+                const targetImg = String(arguments[1] || '');
+                const targetCardId = String(arguments[2] || '');
+                const targetIdx = Number(arguments[3] || 0);
+                const isVis = (el) => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+                const isSidebar = (el) => !!el.closest('aside, nav, header, .settings-content');
+                const videos = Array.from(document.querySelectorAll('video')).filter(v => !isSidebar(v) && isVis(v));
+                const imgs = Array.from(document.querySelectorAll('img')).filter(im => !isSidebar(im) && isVis(im) && im.getBoundingClientRect().width >= 140);
+                let el = null;
+                if (targetSrc) el = videos.find(v => (v.currentSrc || v.src || '').trim() === targetSrc);
+                if (!el && targetImg) el = imgs.find(im => (im.currentSrc || im.src || '').trim() === targetImg);
+                if (!el && targetCardId) {
+                    const card = Array.from(document.querySelectorAll('[data-media-id], [data-tile-id], [data-id], [data-item-id], [id], a[href]')).find(
+                        x => !isSidebar(x) && (x.getAttribute('data-media-id') || x.getAttribute('data-tile-id') || x.getAttribute('data-id') || x.getAttribute('data-item-id') || x.getAttribute('id') || x.getAttribute('href') || '') === targetCardId
+                    );
+                    if (card) el = card.querySelector('video, img') || card;
+                }
+                if (!el) {
+                    const combined = [...videos, ...imgs];
+                    el = combined[targetIdx] || combined[combined.length - 1] || null;
+                }
+                if (!el) return false;
+                el.scrollIntoView({block: 'center'});
+                const r = el.getBoundingClientRect();
+                const cx = r.left + r.width / 2;
+                const cy = r.top + r.height / 2;
+                el.dispatchEvent(new MouseEvent('mouseenter', {bubbles: true, clientX: cx, clientY: cy}));
+                el.dispatchEvent(new MouseEvent('mouseover', {bubbles: true, clientX: cx, clientY: cy}));
+                el.dispatchEvent(new MouseEvent('contextmenu', {bubbles: true, cancelable: true, view: window, button: 2, buttons: 2, clientX: cx, clientY: cy}));
+                return true;
+            """
+            try:
+                if driver.execute_script(js_ctx_script, target_src, target_img, target_card_id, target_idx):
+                    time.sleep(0.45)
+                    opened_context_menu = _has_open_menu_overlay(driver)
+            except Exception:
+                pass
+
+        if opened_context_menu:
+            dl_lbl, has_submenu = _click_menu_option(
+                driver,
+                ("tải xuống", "download"),
+                icon_cues=("download", "file_download"),
+            )
+            if dl_lbl:
+                step1_res = "clicked_context_download"
+                log_cb(f"🖱 Đã chuột phải mở menu tải video trên Flow ({dl_lbl}).")
+                time.sleep(0.45 if has_submenu else 0.35)
+                if has_submenu:
+                    # Hover download submenu if needed & pick 1080p/720p
+                    try:
+                        from selenium.webdriver.common.action_chains import ActionChains
+                        from selenium.webdriver.common.by import By
+
+                        for menu_el in driver.find_elements(By.CSS_SELECTOR, ".cdk-overlay-container [role='menuitem'], .cdk-overlay-container .mat-mdc-menu-item"):
+                            if dl_lbl.lower() in (menu_el.text or "").lower():
+                                ActionChains(driver).move_to_element(menu_el).pause(0.25).perform()
+                                time.sleep(0.35)
+                                break
+                    except Exception:
+                        pass
+            else:
+                _dismiss_flow_overlays(driver)
+                time.sleep(0.2)
+
+        # Step 1B: Fallback to card hover Download / more_vert buttons (supports both <video> and tile <img>)
+        if not step1_res:
+            click_card_dl_js = """
+                const targetSrc = String(arguments[0] || '');
+                const targetIdx = Number(arguments[1] || 0);
+                const targetImg = String(arguments[2] || '');
+                const targetCardId = String(arguments[3] || '');
+                const isSidebar = el => !!el.closest('aside, nav, header');
+                const videos = Array.from(document.querySelectorAll('video')).filter(v => !isSidebar(v));
+                const imgs = Array.from(document.querySelectorAll('img')).filter(im => !isSidebar(im) && im.getBoundingClientRect().width >= 140);
+
+                let targetVideo = videos.find(v => (v.currentSrc || v.src || '').trim() === targetSrc && targetSrc);
+                if (!targetVideo && targetImg) targetVideo = imgs.find(im => (im.currentSrc || im.src || '').trim() === targetImg);
+                if (!targetVideo && targetCardId) {
+                    const card = Array.from(document.querySelectorAll('[data-media-id], [data-tile-id], [data-id], [data-item-id], [id], a[href]')).find(
+                        x => (x.getAttribute('data-media-id') || x.getAttribute('data-tile-id') || x.getAttribute('data-id') || x.getAttribute('data-item-id') || x.getAttribute('id') || x.getAttribute('href') || '') === targetCardId
+                    );
+                    if (card) targetVideo = card.querySelector('video, img') || card;
+                }
+                const combined = [...videos, ...imgs];
+                if (!targetVideo && combined[targetIdx]) targetVideo = combined[targetIdx];
+                if (!targetVideo && combined.length) targetVideo = combined[combined.length - 1];
+                if (!targetVideo) return 'no_video';
+
+                targetVideo.scrollIntoView({block: 'center'});
+                targetVideo.dispatchEvent(new MouseEvent('mouseover', {bubbles: true}));
+                targetVideo.dispatchEvent(new MouseEvent('mouseenter', {bubbles: true}));
+
+                let card = targetVideo.parentElement || targetVideo;
+                for (let i = 0; i < 6 && card && !['MAIN', 'BODY'].includes(card.tagName); i++) {
+                    card.dispatchEvent(new MouseEvent('mouseover', {bubbles: true}));
+                    card.dispatchEvent(new MouseEvent('mouseenter', {bubbles: true}));
+                    const btns = Array.from(card.querySelectorAll('button, a, [role="button"]')).filter(b => {
+                        const r = b.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0 || b.disabled) return false;
+                        const label = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
+                        return label.includes('download') || label.includes('tải xuống') || label.includes('more_vert');
+                    });
+                    const dl = btns.find(b => {
+                        const label = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
+                        return label.includes('download') || label.includes('tải xuống');
+                    });
+                    if (dl) {
+                        dl.click();
+                        return 'clicked_download';
+                    }
+                    const more = btns.find(b => ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')).toLowerCase().includes('more_vert'));
+                    if (more) {
+                        more.click();
+                        return 'clicked_more';
+                    }
+                    card = card.parentElement;
+                }
+                return 'no_btn';
+            """
+            try:
+                step1_res = str(driver.execute_script(click_card_dl_js, target_src, target_idx, target_img, target_card_id) or "")
+            except Exception:
+                step1_res = ""
+
+        # Step 1C: Modal/preview fallback if card hover icons weren't found
+        if step1_res in ("no_btn", ""):
+            if target_el is not None:
+                try:
+                    target_el.click()
+                    opened_modal = True
+                except Exception:
+                    pass
+            if not opened_modal:
+                open_modal_js = """
+                    const targetSrc = String(arguments[0] || '');
+                    const targetIdx = Number(arguments[1] || 0);
+                    const targetImg = String(arguments[2] || '');
+                    const videos = Array.from(document.querySelectorAll('video'));
+                    const imgs = Array.from(document.querySelectorAll('img')).filter(im => !im.closest('aside, nav, header') && im.getBoundingClientRect().width >= 140);
+                    let targetVideo = videos.find(v => (v.currentSrc || v.src || '').trim() === targetSrc && targetSrc);
+                    if (!targetVideo && targetImg) targetVideo = imgs.find(im => (im.currentSrc || im.src || '').trim() === targetImg);
+                    const combined = [...videos, ...imgs];
+                    if (!targetVideo && combined[targetIdx]) targetVideo = combined[targetIdx];
+                    if (!targetVideo && combined.length) targetVideo = combined[combined.length - 1];
+                    if (!targetVideo) return false;
+                    targetVideo.scrollIntoView({block: 'center'});
+                    targetVideo.click();
+                    return true;
+                """
+                try:
+                    if driver.execute_script(open_modal_js, target_src, target_idx, target_img):
+                        opened_modal = True
+                except Exception:
+                    pass
+            if opened_modal:
+                time.sleep(0.8)
+                try:
+                    modal_src = str(driver.execute_script("""
+                        const v = Array.from(document.querySelectorAll('video')).find(x => (x.currentSrc || x.src || '').trim().startsWith('http'));
+                        return v ? (v.currentSrc || v.src || '').trim() : '';
+                    """) or "")
+                    if modal_src:
+                        resolved_src = modal_src
+                        video_item["resolved_src"] = modal_src
+                except Exception:
+                    pass
                 modal_btn_js = """
                     const btns = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(b => {
                         if (b.closest('aside, nav')) return false;
@@ -1464,31 +2020,32 @@ def download_flow_video_1080p(
                     if (more) { more.click(); return 'clicked_more'; }
                     return 'no_btn';
                 """
-                step1_res = str(driver.execute_script(modal_btn_js) or "")
-        except Exception:
-            pass
+                try:
+                    step1_res = str(driver.execute_script(modal_btn_js) or "")
+                except Exception:
+                    pass
 
-    time.sleep(0.5)
+        time.sleep(0.45)
 
-    try:
-        # If we opened a "..." menu, click Download / Tải xuống item next
         if step1_res == "clicked_more":
-            _click_exact_option(driver, ("tải xuống", "download"))
-            time.sleep(0.5)
+            menu_lbl, _sub = _click_menu_option(driver, ("tải xuống", "download"), icon_cues=("download", "file_download"))
+            if not menu_lbl:
+                _click_exact_option(driver, ("tải xuống", "download"))
+            time.sleep(0.45)
 
-        # 2. If a resolution menu opened (720p / 1080p / Upscaled (1080p)), choose 1080p!
-        res_labels = (
-            ("đã nâng cấp (1080p)", "upscaled (1080p)", "1080p", "nâng cấp lên 1080p", "upscale to 1080p", "720p", "original", "kích thước gốc")
-            if want_1080
-            else ("720p", "original", "kích thước gốc", "1080p")
-        )
-        picked_res = _click_exact_option(driver, res_labels)
+        # Step 2: Select 1080p / 720p resolution if a resolution menu opened
+        picked_res, _ = _click_menu_option(driver, res_labels)
+        if not picked_res:
+            picked_res = _click_exact_option(driver, res_labels)
         if picked_res:
             log_cb(f"📥 Đã chọn chất lượng tải về trên Flow: {picked_res}")
 
-        # 3. Wait for downloaded file (and click any post-upscale toast "Tải xuống" button if Flow upscales first)
-        deadline = time.monotonic() + timeout
+        # Step 3: Wait for file download + toast upscaling, with fast HTTP fallback if UI failed
+        start_dl_wait = time.monotonic()
+        deadline = start_dl_wait + timeout
         last_toast_check = 0.0
+        tried_http_fallback = False
+
         while time.monotonic() < deadline:
             if cancel_check():
                 raise RuntimeError("Người dùng đã dừng tác vụ khi đang tải video.")
@@ -1496,61 +2053,83 @@ def download_flow_video_1080p(
             found = _find_downloaded_video_file(dl_dir, before_files)
             if found is not None:
                 size_mb = round(found.stat().st_size / (1024 * 1024), 2)
+                _mark_video_card_downloaded(driver, video_item)
                 log_cb(f"✔ Đã tải video từ Flow: {found.name} ({size_mb} MB)")
                 return found
 
+            elapsed = time.monotonic() - start_dl_wait
+            has_active_part = any(
+                f.is_file() and f.suffix.lower() in (".crdownload", ".tmp", ".part")
+                for f in dl_dir.iterdir()
+            )
+            has_upscale_toast = False
+
             now = time.monotonic()
-            if now - last_toast_check >= 3.0:
+            if now - last_toast_check >= 2.5:
                 last_toast_check = now
-                # If Flow finished upscaling 1080p and popped a toast notification with Download / Tải xuống
-                toast_click_js = """
-                    const toasts = document.querySelectorAll('[data-sonner-toast], [role="status"], [role="alert"], .toast');
+                toast_check_js = """
+                    const toasts = document.querySelectorAll('mat-snack-bar-container, .mdc-snackbar, [data-sonner-toast], [role="status"], [role="alert"], .toast');
+                    let upscaling = false;
                     for (const t of toasts) {
                         const txt = (t.innerText || '').toLowerCase();
                         if (txt.includes('1080') || txt.includes('upscal') || txt.includes('nâng cấp') || txt.includes('ready') || txt.includes('sẵn sàng')) {
+                            upscaling = true;
                             const btn = Array.from(t.querySelectorAll('button, a')).find(b => {
                                 const l = (b.innerText || '').toLowerCase();
                                 return l.includes('download') || l.includes('tải');
                             });
-                            if (btn) { btn.click(); return true; }
+                            if (btn) { btn.click(); return 'clicked_toast'; }
                         }
                     }
-                    return false;
+                    return upscaling ? 'upscaling' : '';
                 """
                 try:
-                    if driver.execute_script(toast_click_js):
+                    toast_state = str(driver.execute_script(toast_check_js) or "")
+                    if toast_state == "clicked_toast":
+                        has_upscale_toast = True
                         log_cb("📥 Phát hiện nút tải bản 1080p hoàn tất trên toast, đang tải về...")
+                    elif toast_state == "upscaling":
+                        has_upscale_toast = True
                 except Exception:
                     pass
 
-            time.sleep(1.0)
+            should_fast_http = (
+                not tried_http_fallback
+                and resolved_src.lower().startswith("http")
+                and not has_active_part
+                and not has_upscale_toast
+                and (step1_res in ("no_btn", "no_video") or elapsed >= 25.0)
+            )
+            if should_fast_http:
+                tried_http_fallback = True
+                log_cb("⚠ Chuyển sang tải trực tiếp qua stream URL của Google Flow...")
+                fallback_path = dl_dir / f"flow_fallback_{int(time.time())}.mp4"
+                dl_fb = _download_via_requests(resolved_src, driver, fallback_path)
+                if dl_fb is not None:
+                    _mark_video_card_downloaded(driver, video_item)
+                    return dl_fb
 
-        # 4. Fallback: direct HTTP download of video stream src if browser UI download failed
-        if target_src.lower().startswith("http"):
+            time.sleep(0.7)
+
+        if not tried_http_fallback and resolved_src.lower().startswith("http"):
             log_cb("⚠ Thử tải trực tiếp qua stream URL dự phòng của Google Flow...")
             fallback_path = dl_dir / f"flow_fallback_{int(time.time())}.mp4"
-            dl_fb = _download_via_requests(target_src, driver, fallback_path)
+            dl_fb = _download_via_requests(resolved_src, driver, fallback_path)
             if dl_fb is not None:
+                _mark_video_card_downloaded(driver, video_item)
                 return dl_fb
 
         raise TimeoutError("Hết thời gian chờ tải video 1080p từ Google Flow.")
     finally:
-        if opened_modal:
-            try:
-                from selenium.webdriver.common.keys import Keys
-                driver.switch_to.active_element.send_keys(Keys.ESCAPE)
-            except Exception:
+        if opened_context_menu or opened_modal:
+            _dismiss_flow_overlays(driver)
+            if opened_modal:
                 try:
-                    driver.execute_script("""
-                        const closeBtn = Array.from(document.querySelectorAll('button, [role="button"]')).find(b => {
-                            const l = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')).toLowerCase();
-                            return l === 'close' || l === 'đóng' || l.includes('close');
-                        });
-                        if (closeBtn) closeBtn.click();
-                    """)
+                    from selenium.webdriver.common.keys import Keys
+                    driver.switch_to.active_element.send_keys(Keys.ESCAPE)
                 except Exception:
                     pass
-            time.sleep(0.3)
+            time.sleep(0.25)
 
 
 def ensure_video_1080p(
@@ -1616,6 +2195,36 @@ def ensure_video_1080p(
     out_h = int(getattr(out_info, "height", target_h) or target_h)
     log_cb(f"✔ Đã chuẩn hóa Full HD {out_w}x{out_h}: {dst.name}")
     return dst, out_w, out_h, True
+
+
+def _pick_matching_in_flight_job(
+    in_flight: list[dict[str, Any]],
+    video_item: dict[str, Any],
+) -> dict[str, Any]:
+    """Match a completed Flow video/tile to its corresponding in-flight prompt job (or oldest FIFO)."""
+    hint = re.sub(r"\s+", " ", str(video_item.get("prompt_hint") or "").strip().lower())
+    if hint and len(in_flight) > 1:
+        hint_words = {w for w in re.findall(r"\w+", hint) if len(w) >= 3}
+        best_job: dict[str, Any] | None = None
+        best_score = 0
+        for job in in_flight:
+            candidates = (
+                str(job.get("prompt_text") or "").strip().lower(),
+                str(job.get("final_prompt") or "").strip().lower(),
+            )
+            for cand in candidates:
+                if not cand:
+                    continue
+                if hint in cand or cand[:28] in hint:
+                    return job
+                cand_words = {w for w in re.findall(r"\w+", cand) if len(w) >= 3}
+                overlap = len(hint_words & cand_words)
+                if overlap > best_score:
+                    best_score = overlap
+                    best_job = job
+        if best_job is not None and best_score >= 2:
+            return best_job
+    return in_flight[0]
 
 
 class VeoFlowBatchRunnerThread(QThread):
@@ -1697,12 +2306,13 @@ class VeoFlowBatchRunnerThread(QThread):
             max(0, total_items - (completed_count + failed_count)),
         )
 
+        pipeline_limit = max(1, min(10, int(getattr(self.settings, "pipeline_size", 5) or 5)))
         effective_concurrency = max(1, min(self.concurrency, len(sorted_accounts)))
         self.log_signal.emit(
             f"🚀 Bắt đầu Farm Veo 3 Flow: {len(self.prompt_items)} prompt "
             f"| Model: {self.settings.model} | Tỉ lệ: {self.settings.aspect_ratio} "
             f"| {self.settings.duration} | x{self.settings.outputs_per_prompt} | {self.settings.target_resolution} "
-            f"| {len(sorted_accounts)} tài khoản ({effective_concurrency} luồng song song)."
+            f"| Hàng đợi: {pipeline_limit} prompt/TK | {len(sorted_accounts)} tài khoản ({effective_concurrency} luồng song song)."
         )
 
         def worker_task(worker_id: int) -> None:
@@ -1819,157 +2429,311 @@ class VeoFlowBatchRunnerThread(QThread):
                             log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
                         )
 
+                    expected_per_prompt = max(1, min(4, int(self.settings.outputs_per_prompt or 1)))
+                    gen_timeout = float(self.settings.generation_timeout or 900.0)
+                    known_video_keys: set[str] = set()
+                    for base_v in snapshot_flow_videos(driver):
+                        known_video_keys |= _video_item_identifiers(base_v)
+
+                    in_flight: list[dict[str, Any]] = []
+
+                    def _requeue_job(job_dict: dict[str, Any]) -> None:
+                        nonlocal failed_count
+                        if job_dict["saved_paths"]:
+                            with stats_lock:
+                                completed_count += 1
+                                rem = max(0, total_items - (completed_count + failed_count))
+                                self.stats_signal.emit(total_items, completed_count, failed_count, rem)
+                            return
+                        if job_dict["retries"] < 2:
+                            with queue_lock:
+                                work_queue.insert(
+                                    0,
+                                    (
+                                        job_dict["prompt_id"],
+                                        job_dict["prompt_text"],
+                                        job_dict["image_path"],
+                                        job_dict["retries"] + 1,
+                                    ),
+                                )
+                        else:
+                            with stats_lock:
+                                failed_count += 1
+                                rem = max(0, total_items - (completed_count + failed_count))
+                                self.stats_signal.emit(total_items, completed_count, failed_count, rem)
+
                     while not self._stopped:
                         while self._paused and not self._stopped:
                             self.worker_status_signal.emit(worker_id, "Đang tạm dừng")
                             time.sleep(1.0)
                         if self._stopped:
+                            for rem_job in reversed(in_flight):
+                                _requeue_job(rem_job)
+                            in_flight.clear()
                             break
 
-                        item = None
-                        with queue_lock:
-                            if work_queue:
-                                item = work_queue.pop(0)
-                        if item is None:
-                            break
-
-                        prompt_id, prompt_text, image_path, retries = item
-                        final_prompt = compose_veo_prompt(prompt_text, self.settings.style_suffix)
-                        self.worker_status_signal.emit(worker_id, f"Đang tạo Prompt #{prompt_id:04d}...")
-                        self.log_signal.emit(f"📝 [{tag}] [Prompt #{prompt_id:04d}]: {final_prompt[:90]}")
-
-                        try:
-                            was_on_dashboard = _has_new_project_button(driver)
-                            if not ensure_flow_project_workspace(
-                                driver,
-                                start_url=start_url,
-                                create_new_project=False,
-                                log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
-                            ):
-                                raise RuntimeError("Không tìm thấy khung nhập prompt trên Google Flow.")
-                            if was_on_dashboard:
-                                apply_flow_settings(
-                                    driver,
-                                    self.settings,
-                                    log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
-                                )
-
-                            baseline_videos = snapshot_flow_videos(driver)
-                            baseline_keys = {str(v.get("key") or "") for v in baseline_videos if v.get("key")}
-
-                            if image_path is not None and self.settings.mode == "frames":
-                                attach_flow_reference_image(
-                                    driver,
-                                    image_path,
-                                    log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
-                                )
-
-                            if not fill_flow_prompt(driver, final_prompt):
-                                raise RuntimeError("Không thể điền prompt vào ô nhập Google Flow.")
-                            time.sleep(0.5)
-
-                            if not submit_flow_prompt(driver):
-                                raise RuntimeError("Không bấm được nút Tạo/Gửi prompt trên Google Flow.")
-
-                            expected = max(1, min(4, int(self.settings.outputs_per_prompt or 1)))
-                            self.log_signal.emit(
-                                f"🚀 [{tag}] [Prompt #{prompt_id:04d}]: Đã gửi prompt ({self.settings.model}), "
-                                f"đang chờ {expected} video..."
-                            )
-
-                            new_videos = wait_for_flow_videos_ready(
-                                driver,
-                                baseline_keys=baseline_keys,
-                                expected_count=expected,
-                                timeout=float(self.settings.generation_timeout or 900.0),
-                                cancel_check=lambda: self._stopped,
-                                log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
-                            )
-                            if self._stopped:
-                                with queue_lock:
-                                    work_queue.insert(0, (prompt_id, prompt_text, image_path, retries))
+                        # Phase 1: Continuously top up up to pipeline_limit (default 5 prompts)
+                        abort_account = False
+                        while len(in_flight) < pipeline_limit and not self._stopped and not self._paused:
+                            item = None
+                            with queue_lock:
+                                if work_queue:
+                                    item = work_queue.pop(0)
+                            if item is None:
                                 break
 
-                            saved_paths: list[Path] = []
-                            for v_idx, v_item in enumerate(new_videos, start=1):
-                                if self._stopped:
+                            prompt_id, prompt_text, image_path, retries = item
+                            final_prompt = compose_veo_prompt(prompt_text, self.settings.style_suffix)
+                            self.worker_status_signal.emit(
+                                worker_id,
+                                f"Gửi Prompt #{prompt_id:04d} ({len(in_flight) + 1}/{pipeline_limit})...",
+                            )
+                            self.log_signal.emit(f"📝 [{tag}] [Prompt #{prompt_id:04d}]: {final_prompt[:90]}")
+
+                            try:
+                                was_on_dashboard = _has_new_project_button(driver)
+                                if not ensure_flow_project_workspace(
+                                    driver,
+                                    start_url=start_url,
+                                    create_new_project=False,
+                                    log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
+                                ):
+                                    raise RuntimeError("Không tìm thấy khung nhập prompt trên Google Flow.")
+                                if was_on_dashboard:
+                                    apply_flow_settings(
+                                        driver,
+                                        self.settings,
+                                        log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
+                                    )
+
+                                if image_path is not None and self.settings.mode == "frames":
+                                    attach_flow_reference_image(
+                                        driver,
+                                        image_path,
+                                        log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
+                                    )
+
+                                if not fill_flow_prompt(driver, final_prompt):
+                                    raise RuntimeError("Không thể điền prompt vào ô nhập Google Flow.")
+                                time.sleep(0.35)
+
+                                if not submit_flow_prompt(driver):
+                                    raise RuntimeError("Không bấm được nút Tạo/Gửi prompt trên Google Flow.")
+                                _wait_composer_cleared(driver, timeout=2.5)
+
+                                err_kind, err_msg = check_flow_page_errors(driver)
+                                if err_kind == "queue_full":
+                                    with queue_lock:
+                                        work_queue.insert(0, (prompt_id, prompt_text, image_path, retries))
+                                    self.log_signal.emit(
+                                        f"ℹ [{tag}]: Flow đang đầy hàng đợi song song ({len(in_flight)} prompt), "
+                                        f"chờ 1 video xong rồi gửi tiếp..."
+                                    )
                                     break
+                                if err_kind == "quota":
+                                    raise VeoQuotaExceededError(err_msg)
+                                if err_kind == "session":
+                                    raise VeoSessionExpiredError(err_msg)
+                                if err_kind == "policy":
+                                    raise VeoPromptRejectedError(err_msg)
+
+                                in_flight.append({
+                                    "prompt_id": prompt_id,
+                                    "prompt_text": prompt_text,
+                                    "final_prompt": final_prompt,
+                                    "image_path": image_path,
+                                    "retries": retries,
+                                    "expected_videos": expected_per_prompt,
+                                    "saved_paths": [],
+                                    "submitted_at": time.monotonic(),
+                                })
                                 self.worker_status_signal.emit(
                                     worker_id,
-                                    f"Tải 1080p Prompt #{prompt_id:04d} ({v_idx}/{len(new_videos)})...",
+                                    f"Đang chạy {len(in_flight)}/{pipeline_limit} prompt...",
                                 )
-                                raw_dl = download_flow_video_1080p(
-                                    driver,
-                                    v_item,
-                                    temp_dl_dir,
-                                    target_resolution=self.settings.target_resolution,
-                                    timeout=float(self.settings.download_timeout or 240.0),
-                                    cancel_check=lambda: self._stopped,
-                                    log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
-                                )
-                                dest_path = build_veo_output_path(
-                                    self.output_dir,
-                                    prompt_id,
-                                    prompt_text,
-                                    variant_index=v_idx,
-                                    total_variants=len(new_videos),
-                                )
-                                final_path, out_w, out_h, upscaled = ensure_video_1080p(
-                                    raw_dl,
-                                    dest_path,
-                                    aspect_ratio=self.settings.aspect_ratio,
-                                    ensure_1080p_ffmpeg=self.settings.ensure_1080p_ffmpeg,
-                                    ffmpeg_path=self.settings.ffmpeg_path,
-                                    ffprobe_path=self.settings.ffprobe_path,
-                                    log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
-                                )
-                                saved_paths.append(final_path)
-                                res_tag = f"{out_w}x{out_h}" + (" (FFmpeg 1080p)" if upscaled else "")
                                 self.log_signal.emit(
-                                    f"🎉 [{tag}] [Prompt #{prompt_id:04d}]: Lưu -> {final_path.name} [{res_tag}]"
+                                    f"🚀 [{tag}] [Prompt #{prompt_id:04d}]: Đã gửi ({len(in_flight)}/{pipeline_limit} song song)"
                                 )
-                                try:
-                                    raw_dl.unlink(missing_ok=True)
-                                except OSError:
-                                    pass
+                                time.sleep(1.2)
 
-                            if saved_paths:
-                                account_done_videos += len(saved_paths)
-                                self.account_completed_signal.emit(acc.account_id, len(saved_paths))
+                            except (VeoQuotaExceededError, VeoSessionExpiredError) as acc_err:
+                                current_job = {
+                                    "prompt_id": prompt_id,
+                                    "prompt_text": prompt_text,
+                                    "final_prompt": final_prompt,
+                                    "image_path": image_path,
+                                    "retries": retries,
+                                    "saved_paths": [],
+                                }
+                                for job_back in reversed([current_job, *in_flight]):
+                                    _requeue_job(job_back)
+                                in_flight.clear()
+                                if isinstance(acc_err, VeoQuotaExceededError):
+                                    self.account_status_signal.emit(acc.account_id, "quota", f"⛔ {acc_err}")
+                                else:
+                                    self.account_status_signal.emit(acc.account_id, "expired", f"🔴 {acc_err}")
+                                self.log_signal.emit(f"🔄 [{tag}]: {acc_err} -> Chuyển sang tài khoản khác!")
+                                account_ended_cleanly = False
+                                abort_account = True
+                                break
+
+                            except Exception as prompt_err:
                                 with stats_lock:
-                                    completed_count += 1
+                                    failed_count += 1
                                     rem = max(0, total_items - (completed_count + failed_count))
                                     self.stats_signal.emit(total_items, completed_count, failed_count, rem)
-                                    pct = int((min(completed_count + failed_count, total_items) / max(1, total_items)) * 100)
-                                    self.progress_signal.emit(pct, f"Đã xong {completed_count}/{total_items} prompt")
-                            else:
-                                raise RuntimeError("Không lưu được file video đầu ra nào.")
+                                self.log_signal.emit(f"❌ [{tag}] [Prompt #{prompt_id:04d}] Lỗi: {prompt_err}")
+                                time.sleep(1.5)
 
-                        except (VeoQuotaExceededError, VeoSessionExpiredError) as acc_err:
-                            # Re-queue current prompt for another enabled account!
-                            with queue_lock:
-                                if retries < 2:
-                                    work_queue.insert(0, (prompt_id, prompt_text, image_path, retries + 1))
-                                else:
-                                    with stats_lock:
-                                        failed_count += 1
-                                        rem = max(0, total_items - (completed_count + failed_count))
-                                        self.stats_signal.emit(total_items, completed_count, failed_count, rem)
-                            if isinstance(acc_err, VeoQuotaExceededError):
-                                self.account_status_signal.emit(acc.account_id, "quota", f"⛔ {acc_err}")
-                            else:
-                                self.account_status_signal.emit(acc.account_id, "expired", f"🔴 {acc_err}")
-                            self.log_signal.emit(f"🔄 [{tag}]: {acc_err} -> Chuyển Prompt #{prompt_id:04d} sang tài khoản khác!")
-                            account_ended_cleanly = False
+                        if abort_account:
+                            break
+                        if not in_flight:
                             break
 
-                        except Exception as prompt_err:
-                            with stats_lock:
-                                failed_count += 1
-                                rem = max(0, total_items - (completed_count + failed_count))
-                                self.stats_signal.emit(total_items, completed_count, failed_count, rem)
-                            self.log_signal.emit(f"❌ [{tag}] [Prompt #{prompt_id:04d}] Lỗi: {prompt_err}")
-                            time.sleep(2.0)
+                        # Phase 2: Poll for ANY finished video, right-click download immediately, free slot -> Phase 1
+                        last_wait_log = time.monotonic()
+                        while in_flight:
+                            if self._stopped:
+                                for rem_job in reversed(in_flight):
+                                    _requeue_job(rem_job)
+                                in_flight.clear()
+                                break
+                            while self._paused and not self._stopped:
+                                self.worker_status_signal.emit(worker_id, "Đang tạm dừng")
+                                time.sleep(1.0)
+                            if self._stopped:
+                                continue
+
+                            err_kind, err_msg = check_flow_page_errors(driver)
+                            if err_kind in ("quota", "session"):
+                                for rem_job in reversed(in_flight):
+                                    _requeue_job(rem_job)
+                                in_flight.clear()
+                                if err_kind == "quota":
+                                    self.account_status_signal.emit(acc.account_id, "quota", f"⛔ {err_msg}")
+                                else:
+                                    self.account_status_signal.emit(acc.account_id, "expired", f"🔴 {err_msg}")
+                                self.log_signal.emit(f"🔄 [{tag}]: {err_msg} -> Chuyển sang tài khoản khác!")
+                                account_ended_cleanly = False
+                                abort_account = True
+                                break
+                            if err_kind == "policy":
+                                self.log_signal.emit(f"⚠ [{tag}]: {err_msg}")
+
+                            all_videos = snapshot_flow_videos(driver)
+                            newly_finished = [
+                                v for v in all_videos
+                                if _is_video_item_ready(v) and not (known_video_keys & _video_item_identifiers(v))
+                            ]
+
+                            if newly_finished:
+                                slot_freed = False
+                                for v_item in newly_finished:
+                                    if self._stopped or not in_flight:
+                                        break
+                                    known_video_keys |= _video_item_identifiers(v_item)
+                                    target_job = _pick_matching_in_flight_job(in_flight, v_item)
+                                    pid = target_job["prompt_id"]
+                                    v_idx = len(target_job["saved_paths"]) + 1
+                                    exp_n = target_job["expected_videos"]
+                                    self.worker_status_signal.emit(
+                                        worker_id,
+                                        f"Chuột phải tải Prompt #{pid:04d} ({v_idx}/{exp_n})...",
+                                    )
+                                    try:
+                                        raw_dl = download_flow_video_1080p(
+                                            driver,
+                                            v_item,
+                                            temp_dl_dir,
+                                            target_resolution=self.settings.target_resolution,
+                                            timeout=float(self.settings.download_timeout or 240.0),
+                                            cancel_check=lambda: self._stopped,
+                                            log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
+                                        )
+                                        if v_item.get("resolved_src"):
+                                            known_video_keys.add(str(v_item["resolved_src"]).strip())
+                                        dest_path = build_veo_output_path(
+                                            self.output_dir,
+                                            pid,
+                                            target_job["prompt_text"],
+                                            variant_index=v_idx,
+                                            total_variants=exp_n,
+                                        )
+                                        final_path, out_w, out_h, upscaled = ensure_video_1080p(
+                                            raw_dl,
+                                            dest_path,
+                                            aspect_ratio=self.settings.aspect_ratio,
+                                            ensure_1080p_ffmpeg=self.settings.ensure_1080p_ffmpeg,
+                                            ffmpeg_path=self.settings.ffmpeg_path,
+                                            ffprobe_path=self.settings.ffprobe_path,
+                                            log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
+                                        )
+                                        target_job["saved_paths"].append(final_path)
+                                        account_done_videos += 1
+                                        self.account_completed_signal.emit(acc.account_id, 1)
+                                        res_tag = f"{out_w}x{out_h}" + (" (FFmpeg 1080p)" if upscaled else "")
+                                        self.log_signal.emit(
+                                            f"🎉 [{tag}] [Prompt #{pid:04d}]: Lưu -> {final_path.name} [{res_tag}]"
+                                        )
+                                        try:
+                                            raw_dl.unlink(missing_ok=True)
+                                        except OSError:
+                                            pass
+
+                                        if len(target_job["saved_paths"]) >= exp_n:
+                                            in_flight.remove(target_job)
+                                            slot_freed = True
+                                            with stats_lock:
+                                                completed_count += 1
+                                                rem = max(0, total_items - (completed_count + failed_count))
+                                                self.stats_signal.emit(total_items, completed_count, failed_count, rem)
+                                                pct = int((min(completed_count + failed_count, total_items) / max(1, total_items)) * 100)
+                                                self.progress_signal.emit(pct, f"Đã xong {completed_count}/{total_items} prompt")
+                                    except Exception as dl_err:
+                                        self.log_signal.emit(f"❌ [{tag}] [Prompt #{pid:04d}] Lỗi tải video: {dl_err}")
+                                        in_flight.remove(target_job)
+                                        slot_freed = True
+                                        with stats_lock:
+                                            if target_job["saved_paths"]:
+                                                completed_count += 1
+                                            else:
+                                                failed_count += 1
+                                            rem = max(0, total_items - (completed_count + failed_count))
+                                            self.stats_signal.emit(total_items, completed_count, failed_count, rem)
+
+                                if slot_freed:
+                                    # Immediately top up the freed pipeline slot with next prompt!
+                                    break
+
+                            if in_flight and (time.monotonic() - in_flight[0]["submitted_at"] >= gen_timeout):
+                                expired_job = in_flight.pop(0)
+                                exp_pid = expired_job["prompt_id"]
+                                with stats_lock:
+                                    if expired_job["saved_paths"]:
+                                        completed_count += 1
+                                        self.log_signal.emit(
+                                            f"⚠ [{tag}] [Prompt #{exp_pid:04d}]: Hết thời gian chờ đủ biến thể, đã lưu {len(expired_job['saved_paths'])} video."
+                                        )
+                                    else:
+                                        failed_count += 1
+                                        self.log_signal.emit(
+                                            f"❌ [{tag}] [Prompt #{exp_pid:04d}]: Quá thời gian chờ ({int(gen_timeout)}s) không thấy video mới."
+                                        )
+                                    rem = max(0, total_items - (completed_count + failed_count))
+                                    self.stats_signal.emit(total_items, completed_count, failed_count, rem)
+                                break
+
+                            now = time.monotonic()
+                            if now - last_wait_log >= 15.0 and in_flight:
+                                last_wait_log = now
+                                ids_str = ", ".join(f"#{j['prompt_id']:04d}" for j in in_flight)
+                                self.log_signal.emit(
+                                    f"⏳ [{tag}]: Đang chờ {len(in_flight)} prompt song song ({ids_str})..."
+                                )
+                            time.sleep(2.5)
+
+                        if abort_account:
+                            break
 
                     if account_ended_cleanly and not self._stopped:
                         self.account_status_signal.emit(

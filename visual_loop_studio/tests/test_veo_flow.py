@@ -32,7 +32,10 @@ from auth.veo_flow_auth import (
 from auth.veo_flow_generation import (
     VeoFlowSettings,
     VeoQuotaExceededError,
+    _is_video_item_ready,
+    _pick_matching_in_flight_job,
     _select_flow_model,
+    _video_item_identifiers,
     apply_flow_settings,
     build_veo_output_path,
     compose_veo_prompt,
@@ -40,6 +43,7 @@ from auth.veo_flow_generation import (
     ensure_flow_project_workspace,
     ensure_video_1080p,
     is_veo_policy_error,
+    is_veo_queue_full_error,
     is_veo_quota_exhausted,
     is_veo_session_expired,
     match_model_option_score,
@@ -263,6 +267,33 @@ class TestVeoFlowHelpersAndMedia(unittest.TestCase):
         self.assertTrue(is_veo_policy_error("Prompt violates safety policy"))
         self.assertFalse(is_veo_policy_error("Video is ready to download"))
 
+        self.assertTrue(is_veo_queue_full_error("Too many concurrent generations, please wait until one finishes"))
+        self.assertTrue(is_veo_queue_full_error("Hàng đợi đầy, tối đa 5 video"))
+        self.assertFalse(is_veo_quota_exhausted("Too many concurrent generations, please wait until one finishes"))
+
+        tile_item = {
+            "index": 0,
+            "kind": "tile",
+            "key": "tile_1",
+            "src": "",
+            "img_src": "https://lh3.googleusercontent.com/thumb1",
+            "card_id": "media_1",
+        }
+        self.assertTrue(_is_video_item_ready(tile_item))
+        self.assertEqual(
+            _video_item_identifiers(tile_item),
+            {"tile_1", "https://lh3.googleusercontent.com/thumb1", "media_1"},
+        )
+
+        jobs = [
+            {"prompt_id": 1, "prompt_text": "Misty pine forest at sunrise", "final_prompt": "Misty pine forest at sunrise"},
+            {"prompt_id": 2, "prompt_text": "Ocean waves crashing on cliff", "final_prompt": "Ocean waves crashing on cliff"},
+        ]
+        matched = _pick_matching_in_flight_job(jobs, {"prompt_hint": "Ocean waves crashing on cliff"})
+        self.assertEqual(matched["prompt_id"], 2)
+        fifo_fallback = _pick_matching_in_flight_job(jobs, {"prompt_hint": ""})
+        self.assertEqual(fifo_fallback["prompt_id"], 1)
+
         self.assertTrue(is_veo_session_expired("https://accounts.google.com/v3/signin", ""))
         self.assertTrue(is_veo_session_expired("https://labs.google/fx/vi/tools/flow", "Sign in with Google"))
         self.assertFalse(is_veo_session_expired("https://labs.google/fx/vi/tools/flow", "Veo 3.1 - Lite"))
@@ -476,6 +507,43 @@ class TestVeoFlowMockedSelenium(unittest.TestCase):
         self.assertEqual(chosen, "Veo 3.1 - Fast")
         self.assertEqual(clicked_idx, [1])
 
+    def test_download_right_click_context_menu_on_tile_and_stamps_card(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dl_dir = Path(tmp)
+            mock_driver = MagicMock()
+            state = {"ctx_sent": False, "stamped": False}
+
+            def fake_exec(script, *args):
+                if "combined[targetIdx]" in script and "hasAttribute" not in script and "contextmenu" not in script and "clicked_download" not in script:
+                    return None
+                if "contextmenu" in script:
+                    state["ctx_sent"] = True
+                    return True
+                if ".cdk-overlay-container" in script and "mat-mdc-menu-item" in script and "arguments" not in script:
+                    return state["ctx_sent"]
+                if "cleanLabel" in script and len(args) >= 2 and "download" in str(args):
+                    return ["Tải xuống", True]
+                if "cleanLabel" in script and len(args) >= 2 and "1080p" in str(args):
+                    target = dl_dir / "veo_right_click_1080p.mp4"
+                    target.write_bytes(b"1" * 20480)
+                    return ["Đã nâng cấp (1080p)", False]
+                if "vlsVeoDownloaded" in script:
+                    state["stamped"] = True
+                    return True
+                return False
+
+            mock_driver.execute_script.side_effect = fake_exec
+            downloaded = download_flow_video_1080p(
+                mock_driver,
+                {"index": 0, "kind": "tile", "key": "tile_1", "src": "", "img_src": "https://lh3.googleusercontent.com/t1", "card_id": "tile_1"},
+                dl_dir,
+                target_resolution="1080p",
+                timeout=10.0,
+            )
+            self.assertEqual(downloaded.name, "veo_right_click_1080p.mp4")
+            self.assertTrue(state["ctx_sent"])
+            self.assertTrue(state["stamped"])
+
 
 class TestVeoFlowStudioUI(unittest.TestCase):
     @classmethod
@@ -502,10 +570,15 @@ class TestVeoFlowStudioUI(unittest.TestCase):
             self.assertEqual(page.overall_progress.format(), "0 / 2 video (0.0%)")
 
             # Verify settings persistence
+            self.assertEqual(page.pipeline_spin.value(), 5)
+            self.assertEqual(settings.veo_flow_pipeline_size, 5)
+            page.pipeline_spin.setValue(4)
             page.model_combo.setCurrentText("Veo 3.1 - Fast")
             page.resolution_combo.setCurrentText("1080p")
             page.outputs_combo.setCurrentIndex(page.outputs_combo.findData(4))
             page.aspect_ratio_combo.setCurrentText("9:16")
+            self.assertEqual(settings.veo_flow_pipeline_size, 4)
+            self.assertEqual(page._collect_flow_settings().pipeline_size, 4)
             self.assertEqual(settings.veo_flow_model, "Veo 3.1 - Fast")
             self.assertEqual(settings.veo_flow_resolution, "1080p")
             self.assertEqual(settings.veo_flow_outputs_per_prompt, 4)

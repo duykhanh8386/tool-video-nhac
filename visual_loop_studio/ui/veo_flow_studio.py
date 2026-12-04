@@ -512,8 +512,23 @@ class VeoFlowStudioPage(QWidget):
         self.concurrency_spin.setMinimumWidth(60)
         self.concurrency_spin.valueChanged.connect(self._save_settings)
 
-        lbl_conc_desc = QLabel("tài khoản song song. Khi 1 tài khoản hết tín dụng, prompt tự chuyển sang tài khoản còn lại.")
+        lbl_conc_desc = QLabel("TK song song.")
         lbl_conc_desc.setStyleSheet("color: #475569; font-size: 12px;")
+
+        lbl_pipe = QLabel("📨 Gửi liên tục/TK:")
+        lbl_pipe.setStyleSheet("font-weight: 700; color: #1e293b; font-size: 13px; padding-left: 6px;")
+        self.pipeline_spin = QSpinBox()
+        self.pipeline_spin.setRange(1, 10)
+        self.pipeline_spin.setValue(int(getattr(self.settings, "veo_flow_pipeline_size", 5) or 5))
+        self.pipeline_spin.setMinimumHeight(32)
+        self.pipeline_spin.setMinimumWidth(56)
+        self.pipeline_spin.setToolTip(
+            "Gửi liên tục N prompt cùng lúc trên mỗi tài khoản; cứ xong 1 video sẽ tự chuột phải tải về và gửi prompt tiếp theo ngay."
+        )
+        self.pipeline_spin.valueChanged.connect(self._save_settings)
+        lbl_pipe_desc = QLabel("prompt/luồng")
+        lbl_pipe_desc.setStyleSheet("color: #475569; font-size: 12px;")
+        lbl_pipe_desc.setToolTip(self.pipeline_spin.toolTip())
 
         self.btn_select_all = QPushButton("☑ Chọn tất cả")
         self.btn_select_all.setMinimumHeight(30)
@@ -526,6 +541,9 @@ class VeoFlowStudioPage(QWidget):
         cfg_row.addWidget(lbl_conc)
         cfg_row.addWidget(self.concurrency_spin)
         cfg_row.addWidget(lbl_conc_desc)
+        cfg_row.addWidget(lbl_pipe)
+        cfg_row.addWidget(self.pipeline_spin)
+        cfg_row.addWidget(lbl_pipe_desc)
         cfg_row.addStretch()
         cfg_row.addWidget(self.btn_select_all)
         cfg_row.addWidget(self.btn_deselect_all)
@@ -865,6 +883,7 @@ class VeoFlowStudioPage(QWidget):
         self.settings.veo_flow_start_url = self.url_edit.text().strip() or VEO_FLOW_START_URL
         self.settings.veo_flow_headless = self.headless_check.isChecked()
         self.settings.veo_flow_concurrency = self.concurrency_spin.value()
+        self.settings.veo_flow_pipeline_size = self.pipeline_spin.value()
         self.settings.veo_flow_model = self.model_combo.currentText().strip() or VEO_FLOW_MODELS[0]
         self.settings.veo_flow_mode = str(self.mode_combo.currentData() or "ingredients")
         self.settings.veo_flow_aspect_ratio = self.aspect_ratio_combo.currentText().strip() or "16:9"
@@ -1295,6 +1314,7 @@ class VeoFlowStudioPage(QWidget):
             target_resolution=self.resolution_combo.currentText().strip() or "1080p",
             ensure_1080p_ffmpeg=self.ensure_1080p_check.isChecked(),
             style_suffix=self.style_suffix_edit.text().strip(),
+            pipeline_size=self.pipeline_spin.value(),
             ffmpeg_path=getattr(self.settings, "ffmpeg_path", "ffmpeg") or "ffmpeg",
             ffprobe_path=getattr(self.settings, "ffprobe_path", "ffprobe") or "ffprobe",
         )

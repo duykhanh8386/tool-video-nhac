@@ -48,6 +48,7 @@ class AppSettings:
     veo_flow_start_url: str = "https://flow.google.com/"
     veo_flow_headless: bool = False
     veo_flow_concurrency: int = 1
+    veo_flow_pipeline_size: int = 5
     veo_flow_model: str = "Veo 3.1 - Lite [Lower Priority]"
     veo_flow_mode: str = "ingredients"
     veo_flow_aspect_ratio: str = "16:9"
