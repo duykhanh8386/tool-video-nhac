@@ -36,6 +36,7 @@ from auth.veo_flow_auth import (
     resolve_matching_chromedriver,
 )
 from auth.veo_flow_generation import (
+    VEO_LOW_PRIORITY_FALLBACK_MODEL,
     VeoFlowBatchRunnerThread,
     VeoFlowSettings,
     VeoQuotaExceededError,
@@ -51,6 +52,9 @@ from auth.veo_flow_generation import (
     download_flow_video_1080p,
     ensure_flow_project_workspace,
     ensure_video_1080p,
+    is_lower_priority_veo_model,
+    is_veo_credit_exhausted,
+    is_veo_hard_quota_limit,
     is_veo_policy_error,
     is_veo_queue_full_error,
     is_veo_quota_exhausted,
@@ -499,6 +503,19 @@ class TestVeoFlowHelpersAndMedia(unittest.TestCase):
         self.assertGreater(s_exact, s_lite)
         self.assertGreater(s_lite, s_fast)
 
+        self.assertTrue(is_lower_priority_veo_model(VEO_LOW_PRIORITY_FALLBACK_MODEL))
+        self.assertTrue(is_lower_priority_veo_model("Veo 3.1 - Fast [Lower Priority]"))
+        self.assertTrue(is_lower_priority_veo_model("Veo 3.1 - Lite (Low)"))
+        self.assertFalse(is_lower_priority_veo_model("Veo 3.1 - Fast"))
+        self.assertFalse(is_lower_priority_veo_model("Veo Flow 3.1 - Lite"))
+
+        self.assertTrue(is_veo_credit_exhausted("Bạn không đủ tín dụng để tạo video"))
+        self.assertFalse(is_veo_hard_quota_limit("Bạn không đủ tín dụng để tạo video"))
+        self.assertTrue(is_veo_hard_quota_limit("You've reached your daily limit"))
+        self.assertFalse(is_veo_credit_exhausted("You've reached your daily limit"))
+        self.assertFalse(is_veo_credit_exhausted("Quá trình tạo sẽ tốn 0 tín dụng"))
+        self.assertFalse(is_veo_hard_quota_limit("Quá trình tạo sẽ tốn 0 tín dụng"))
+
     def test_ensure_video_1080p_with_real_ffmpeg(self) -> None:
         ffmpeg_cmd, ffprobe_cmd = _resolve_media_tools()
         if not Path(ffmpeg_cmd).is_file() and not shutil.which("ffmpeg"):
@@ -803,8 +820,8 @@ class TestVeoFlowMockedSelenium(unittest.TestCase):
             events: list[tuple[str, int]] = []
             logs: list[str] = []
             finished: list[tuple[bool, str]] = []
-            runner.log_signal.connect(logs.append)
-            runner.batch_finished_signal.connect(lambda ok, msg: finished.append((ok, msg)))
+            runner.log_signal.connect(logs.append, Qt.DirectConnection)
+            runner.batch_finished_signal.connect(lambda ok, msg: finished.append((ok, msg)), Qt.DirectConnection)
 
             submitted_ids: list[int] = []
             snap_phase = {"after_batch_one": False}
@@ -879,6 +896,272 @@ class TestVeoFlowMockedSelenium(unittest.TestCase):
             ])
             self.assertEqual(sorted(pid for kind, pid in events if kind == "save"), [1, 2, 3, 4, 5, 6])
             self.assertFalse(any("cannot access local variable" in line for line in logs))
+
+    def test_check_flow_page_errors_ignores_static_zero_credit_body_and_separates_limits(self) -> None:
+        mock_driver = MagicMock()
+        mock_driver.current_url = "https://flow.google.com/project/xyz"
+        mock_driver.execute_script.side_effect = [
+            {
+                "alerts": [],
+                "dialogs": [],
+                "body": "Skip to main content\nVeo 3.1 - Lite [Lower Priority]\nCòn 0 tín dụng\nHết tín dụng\nNâng cấp gói",
+                "failedCardCount": 0,
+                "failedCardSnippet": "",
+            },
+            {
+                "alerts": [],
+                "dialogs": [],
+                "body": "Skip to main content\nVeo 3.1 - Lite [Lower Priority]\nYou've reached your daily limit for today",
+                "failedCardCount": 0,
+                "failedCardSnippet": "",
+            },
+            {
+                "alerts": ["Bạn không đủ tín dụng để tạo video"],
+                "dialogs": [],
+                "body": "Skip to main content",
+                "failedCardCount": 0,
+                "failedCardSnippet": "",
+            },
+            {
+                "alerts": [],
+                "dialogs": ["Not enough credits. Upgrade to continue"],
+                "body": "Skip to main content",
+                "failedCardCount": 0,
+                "failedCardSnippet": "",
+            },
+        ]
+
+        # Static 0-credit text in body without active alert/dialog must NOT abort
+        self.assertEqual(check_flow_page_errors(mock_driver), ("", ""))
+
+        # Hard daily limit in body returns "quota" with the matching limit line (not "Skip to main content")
+        kind_q, msg_q = check_flow_page_errors(mock_driver)
+        self.assertEqual(kind_q, "quota")
+        self.assertIn("You've reached your daily limit", msg_q)
+        self.assertNotIn("Skip to main content", msg_q)
+
+        # Active toast vs modal dialog credit warnings
+        kind_c, msg_c = check_flow_page_errors(mock_driver)
+        self.assertEqual(kind_c, "credits")
+        self.assertIn("không đủ tín dụng", msg_c.lower())
+
+        kind_d, msg_d = check_flow_page_errors(mock_driver)
+        self.assertEqual(kind_d, "credits_dialog")
+        self.assertIn("Not enough credits", msg_d)
+
+    def test_batch_runner_continues_on_zero_credit_account_with_lite_lower_priority(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prof = root / "profile"
+            (prof / "Default" / "Network").mkdir(parents=True, exist_ok=True)
+            (prof / "Local State").write_text("{}", encoding="utf-8")
+            (prof / "Default" / "Network" / "Cookies").write_bytes(b"sqlite")
+            out_dir = root / "output"
+
+            acc = VeoFlowAccount(
+                account_id="veo_1",
+                name="Veo 1",
+                email="duchieuu204@gmail.com",
+                profile_dir=str(prof),
+                auth_mode="profile",
+                enabled=True,
+            )
+            prompts = [(1, "Antelope Canyon sunlit walls", None), (2, "Grand Canyon sunset cliffs", None)]
+            settings = VeoFlowSettings(model=VEO_LOW_PRIORITY_FALLBACK_MODEL, pipeline_size=2)
+            runner = VeoFlowBatchRunnerThread([acc], prompts, out_dir, settings, concurrency=1, headless=True)
+
+            logs: list[str] = []
+            finished: list[tuple[bool, str]] = []
+            submitted_pids: list[int] = []
+            runner.log_signal.connect(logs.append, Qt.DirectConnection)
+            runner.batch_finished_signal.connect(lambda ok, msg: finished.append((ok, msg)), Qt.DirectConnection)
+
+            def fake_fill(_drv, txt):
+                submitted_pids.append(1 if "Antelope" in txt else 2)
+                return True
+
+            def fake_snapshot(_drv):
+                return [
+                    {
+                        "index": idx,
+                        "kind": "tile",
+                        "key": f"tile_{pid}",
+                        "src": "",
+                        "img_src": f"https://cdn.example/tile_{pid}.jpg",
+                        "card_id": f"card_{pid}",
+                        "prompt_hint": "Antelope Canyon sunlit walls" if pid == 1 else "Grand Canyon sunset cliffs",
+                    }
+                    for idx, pid in enumerate(submitted_pids)
+                ]
+
+            def fake_download(_drv, v_item, dl_dir, **_kwargs):
+                pid = int(str(v_item["key"]).split("_")[1])
+                raw = Path(dl_dir) / f"raw_{pid}.mp4"
+                raw.write_bytes(b"0" * 20480)
+                return raw
+
+            def fake_ensure_1080p(raw_dl, dest_path, **_kwargs):
+                shutil.copy2(raw_dl, dest_path)
+                return Path(dest_path), 1920, 1080, False
+
+            with (
+                patch("auth.veo_flow_generation.create_veo_flow_chrome_driver", return_value=MagicMock()),
+                patch("auth.veo_flow_generation.wait_for_veo_flow_login", return_value=(True, "duchieuu204@gmail.com", "OK")),
+                patch("auth.veo_flow_generation._has_new_project_button", return_value=False),
+                patch("auth.veo_flow_generation.ensure_flow_project_workspace", return_value=True),
+                patch("auth.veo_flow_generation.apply_flow_settings", return_value={"model": VEO_LOW_PRIORITY_FALLBACK_MODEL, "outputs_per_prompt": "x1"}),
+                patch("auth.veo_flow_generation.fill_flow_prompt", side_effect=fake_fill),
+                patch("auth.veo_flow_generation.submit_flow_prompt", return_value=True),
+                patch("auth.veo_flow_generation._wait_composer_cleared", return_value=True),
+                patch("auth.veo_flow_generation.check_flow_page_errors", return_value=("credits", "Tài khoản hết tín dụng Veo: Hết tín dụng / Còn 0 tín dụng")),
+                patch("auth.veo_flow_generation.count_flow_failed_cards", return_value=(0, "")),
+                patch("auth.veo_flow_generation.snapshot_flow_videos", side_effect=fake_snapshot),
+                patch("auth.veo_flow_generation.download_flow_video_1080p", side_effect=fake_download),
+                patch("auth.veo_flow_generation.ensure_video_1080p", side_effect=fake_ensure_1080p),
+                patch("auth.veo_flow_generation.time.sleep", return_value=None),
+            ):
+                runner.run()
+
+            self.assertEqual(finished, [(True, "Hoàn tất Farm Veo 3: 2/2 prompt thành công, 0 lỗi.")])
+            self.assertEqual(submitted_pids, [1, 2])
+            self.assertTrue(any("0 tín dụng" in line and "tiếp tục farm" in line for line in logs))
+
+    def test_batch_runner_switches_paid_model_to_lite_lower_priority_on_credit_exhaustion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prof = root / "profile"
+            (prof / "Default" / "Network").mkdir(parents=True, exist_ok=True)
+            (prof / "Local State").write_text("{}", encoding="utf-8")
+            (prof / "Default" / "Network" / "Cookies").write_bytes(b"sqlite")
+            out_dir = root / "output"
+
+            acc = VeoFlowAccount(
+                account_id="veo_1",
+                name="Veo 1",
+                email="u@gmail.com",
+                profile_dir=str(prof),
+                auth_mode="profile",
+                enabled=True,
+            )
+            prompts = [(1, "Prompt Alpha", None), (2, "Prompt Beta", None)]
+            settings = VeoFlowSettings(model="Veo 3.1 - Fast", pipeline_size=2)
+            runner = VeoFlowBatchRunnerThread([acc], prompts, out_dir, settings, concurrency=1, headless=True)
+
+            finished: list[tuple[bool, str]] = []
+            applied_models: list[str] = []
+            submitted: list[int] = []
+            state = {"switched": False}
+            runner.batch_finished_signal.connect(lambda ok, msg: finished.append((ok, msg)), Qt.DirectConnection)
+
+            def fake_apply(_drv, cfg, **_kwargs):
+                applied_models.append(cfg.model)
+                if is_lower_priority_veo_model(cfg.model):
+                    state["switched"] = True
+                return {"model": cfg.model, "outputs_per_prompt": "x1"}
+
+            def fake_fill(_drv, txt):
+                pid = 1 if "Alpha" in txt else 2
+                if state["switched"]:
+                    submitted.append(pid)
+                return True
+
+            def fake_check(_drv, **_kwargs):
+                if not state["switched"]:
+                    return ("credits_dialog", "Tài khoản hết tín dụng Veo: Not enough credits")
+                return ("", "")
+
+            def fake_snapshot(_drv):
+                return [
+                    {
+                        "index": idx,
+                        "kind": "tile",
+                        "key": f"tile_{pid}",
+                        "src": "",
+                        "img_src": f"https://cdn.example/tile_{pid}.jpg",
+                        "card_id": f"card_{pid}",
+                        "prompt_hint": "Prompt Alpha" if pid == 1 else "Prompt Beta",
+                    }
+                    for idx, pid in enumerate(submitted)
+                ]
+
+            def fake_download(_drv, v_item, dl_dir, **_kwargs):
+                pid = int(str(v_item["key"]).split("_")[1])
+                raw = Path(dl_dir) / f"raw_{pid}.mp4"
+                raw.write_bytes(b"0" * 20480)
+                return raw
+
+            def fake_ensure_1080p(raw_dl, dest_path, **_kwargs):
+                shutil.copy2(raw_dl, dest_path)
+                return Path(dest_path), 1920, 1080, False
+
+            with (
+                patch("auth.veo_flow_generation.create_veo_flow_chrome_driver", return_value=MagicMock()),
+                patch("auth.veo_flow_generation.wait_for_veo_flow_login", return_value=(True, "u@gmail.com", "OK")),
+                patch("auth.veo_flow_generation._has_new_project_button", return_value=False),
+                patch("auth.veo_flow_generation.ensure_flow_project_workspace", return_value=True),
+                patch("auth.veo_flow_generation.apply_flow_settings", side_effect=fake_apply),
+                patch("auth.veo_flow_generation._dismiss_flow_dialogs"),
+                patch("auth.veo_flow_generation.fill_flow_prompt", side_effect=fake_fill),
+                patch("auth.veo_flow_generation.submit_flow_prompt", return_value=True),
+                patch("auth.veo_flow_generation._wait_composer_cleared", return_value=True),
+                patch("auth.veo_flow_generation.check_flow_page_errors", side_effect=fake_check),
+                patch("auth.veo_flow_generation.count_flow_failed_cards", return_value=(0, "")),
+                patch("auth.veo_flow_generation.snapshot_flow_videos", side_effect=fake_snapshot),
+                patch("auth.veo_flow_generation.download_flow_video_1080p", side_effect=fake_download),
+                patch("auth.veo_flow_generation.ensure_video_1080p", side_effect=fake_ensure_1080p),
+                patch("auth.veo_flow_generation.time.sleep", return_value=None),
+            ):
+                runner.run()
+
+            self.assertEqual(applied_models, ["Veo 3.1 - Fast", VEO_LOW_PRIORITY_FALLBACK_MODEL])
+            self.assertEqual(submitted, [1, 2])
+            self.assertEqual(finished, [(True, "Hoàn tất Farm Veo 3: 2/2 prompt thành công, 0 lỗi.")])
+
+    def test_batch_runner_aborts_cleanly_when_lower_priority_fallback_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prof = root / "profile"
+            (prof / "Default" / "Network").mkdir(parents=True, exist_ok=True)
+            (prof / "Local State").write_text("{}", encoding="utf-8")
+            (prof / "Default" / "Network" / "Cookies").write_bytes(b"sqlite")
+            out_dir = root / "output"
+
+            acc = VeoFlowAccount(
+                account_id="veo_1",
+                name="Veo 1",
+                email="u@gmail.com",
+                profile_dir=str(prof),
+                auth_mode="profile",
+                enabled=True,
+            )
+            prompts = [(1, "Prompt Alpha", None)]
+            settings = VeoFlowSettings(model="Veo 3.1 - Fast", pipeline_size=1)
+            runner = VeoFlowBatchRunnerThread([acc], prompts, out_dir, settings, concurrency=1, headless=True)
+
+            acc_statuses: list[tuple[str, str]] = []
+            finished: list[tuple[bool, str]] = []
+            runner.account_status_signal.connect(lambda _aid, st, _msg: acc_statuses.append((_aid, st)), Qt.DirectConnection)
+            runner.batch_finished_signal.connect(lambda ok, msg: finished.append((ok, msg)), Qt.DirectConnection)
+
+            with (
+                patch("auth.veo_flow_generation.create_veo_flow_chrome_driver", return_value=MagicMock()),
+                patch("auth.veo_flow_generation.wait_for_veo_flow_login", return_value=(True, "u@gmail.com", "OK")),
+                patch("auth.veo_flow_generation._has_new_project_button", return_value=False),
+                patch("auth.veo_flow_generation.ensure_flow_project_workspace", return_value=True),
+                patch("auth.veo_flow_generation.apply_flow_settings", return_value={"model": "Veo 3.1 - Lite", "outputs_per_prompt": "x1"}),
+                patch("auth.veo_flow_generation._dismiss_flow_dialogs"),
+                patch("auth.veo_flow_generation.fill_flow_prompt", return_value=True),
+                patch("auth.veo_flow_generation.submit_flow_prompt", return_value=True),
+                patch("auth.veo_flow_generation._wait_composer_cleared", return_value=False),
+                patch("auth.veo_flow_generation.check_flow_page_errors", return_value=("credits_dialog", "Tài khoản hết tín dụng Veo: Upgrade to continue")),
+                patch("auth.veo_flow_generation.count_flow_failed_cards", return_value=(0, "")),
+                patch("auth.veo_flow_generation.snapshot_flow_videos", return_value=[]),
+                patch("auth.veo_flow_generation.time.sleep", return_value=None),
+            ):
+                runner.run()
+
+            self.assertIn(("veo_1", "quota"), acc_statuses)
+            self.assertEqual(finished, [(True, "Hoàn tất Farm Veo 3: 0/1 prompt thành công, 0 lỗi.")])
 
 
 class TestVeoFlowStudioUI(unittest.TestCase):

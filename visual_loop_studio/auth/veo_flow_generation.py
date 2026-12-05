@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -49,6 +49,9 @@ class VeoPromptRejectedError(RuntimeError):
 
 class VeoUnusualActivityError(RuntimeError):
     """Raised when Google Flow flags unusual activity or transient generation failure requiring F5 recovery."""
+
+
+VEO_LOW_PRIORITY_FALLBACK_MODEL = "Veo 3.1 - Lite [Lower Priority]"
 
 
 @dataclass
@@ -132,35 +135,80 @@ def scan_completed_prompt_ids(output_dir: Path | str, outputs_per_prompt: int = 
     return {pid for pid, cnt in counts.items() if cnt >= needed}
 
 
+def is_lower_priority_veo_model(model_name: str) -> bool:
+    """Return True if `model_name` selects a 0-credit Google Flow Lower Priority tier."""
+    low = str(model_name or "").strip().lower()
+    if not low:
+        return False
+    if "lower priority" in low or "ưu tiên thấp" in low:
+        return True
+    return "lite" in low and bool(re.search(r"\blow\b", low))
+
+
+_VEO_HARD_QUOTA_MARKERS: tuple[str, ...] = (
+    "hết lượt tạo",
+    "daily limit reached",
+    "reached your daily limit",
+    "quota exceeded",
+    "too many requests",
+    "rate limit exceeded",
+)
+
+_VEO_CREDIT_EXHAUSTION_MARKERS: tuple[str, ...] = (
+    "không đủ tín dụng",
+    "hết tín dụng",
+    "not enough credits",
+    "out of credits",
+    "insufficient credits",
+    "no credits left",
+    "0 credits remaining",
+    "còn 0 tín dụng",
+    "credit limit",
+    "upgrade to continue",
+    "nâng cấp gói",
+)
+
+
+def _clean_zero_credit_cost_notices(text: str) -> str:
+    """Normalize text and strip Flow's benign 0-credit generation cost notices."""
+    cleaned = str(text or "").lower()
+    # Explicitly ignore Flow's standard info label: "Quá trình tạo sẽ tốn 0 tín dụng" / "will cost 0 credits"
+    cleaned = re.sub(r"(?:sẽ\s*tốn|tốn|cost|costs|uses?)\s*0\s*(?:tín dụng|credits?)", " ", cleaned)
+    cleaned = re.sub(r"\bfree\s*\(0\s*(?:tín dụng|credits?)\)", " ", cleaned)
+    return cleaned
+
+
+def is_veo_hard_quota_limit(text: str) -> bool:
+    """Detect hard rate/daily generation limits that block even 0-credit Lower Priority runs."""
+    if not text:
+        return False
+    cleaned = _clean_zero_credit_cost_notices(text)
+    return any(m in cleaned for m in _VEO_HARD_QUOTA_MARKERS)
+
+
+def is_veo_credit_exhausted(text: str) -> bool:
+    """Detect paid credit-balance exhaustion notices on Google Flow."""
+    if not text:
+        return False
+    cleaned = _clean_zero_credit_cost_notices(text)
+    return any(m in cleaned for m in _VEO_CREDIT_EXHAUSTION_MARKERS)
+
+
 def is_veo_quota_exhausted(text: str) -> bool:
     """Detect Google Flow quota/credit exhaustion without false-positiving on free 0-credit notices."""
     if not text:
         return False
-    cleaned = text.lower()
-    # Explicitly ignore Flow's standard info label: "Quá trình tạo sẽ tốn 0 tín dụng" / "will cost 0 credits"
-    cleaned = re.sub(r"(?:sẽ\s*tốn|tốn|cost|costs|uses?)\s*0\s*(?:tín dụng|credits?)", " ", cleaned)
-    cleaned = re.sub(r"\bfree\s*\(0\s*(?:tín dụng|credits?)\)", " ", cleaned)
+    return is_veo_hard_quota_limit(text) or is_veo_credit_exhausted(text)
 
-    markers = (
-        "không đủ tín dụng",
-        "hết tín dụng",
-        "hết lượt tạo",
-        "not enough credits",
-        "out of credits",
-        "insufficient credits",
-        "no credits left",
-        "0 credits remaining",
-        "còn 0 tín dụng",
-        "credit limit",
-        "daily limit reached",
-        "reached your daily limit",
-        "quota exceeded",
-        "too many requests",
-        "rate limit exceeded",
-        "upgrade to continue",
-        "nâng cấp gói",
-    )
-    return any(m in cleaned for m in markers)
+
+def _extract_matching_line(text: str, markers: tuple[str, ...], max_len: int = 140) -> str:
+    """Return the first non-empty line in `text` matching one of `markers`, falling back to line 1."""
+    lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+    for ln in lines:
+        cleaned = _clean_zero_credit_cost_notices(ln)
+        if any(m in cleaned for m in markers):
+            return ln[:max_len]
+    return lines[0][:max_len] if lines else ""
 
 
 def is_veo_queue_full_error(text: str) -> bool:
@@ -337,6 +385,39 @@ def dismiss_flow_popups(driver: Any) -> None:
                 try { b.click(); } catch(e) {}
             }
         }
+    """
+    try:
+        driver.execute_script(script)
+    except Exception:
+        pass
+
+
+def _dismiss_flow_dialogs(driver: Any) -> None:
+    """Best-effort dismissal of credit/upsell modal dialogs without clicking upgrade/buy actions."""
+    script = """
+        const isVis = (el) => {
+            if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .mat-mdc-dialog-container')).filter(isVis);
+        for (const dlg of dialogs) {
+            const btns = Array.from(dlg.querySelectorAll('button, [role="button"]')).filter(isVis);
+            const closeBtn = btns.find(b => {
+                const lbl = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).replace(/\\s+/g, ' ').trim().toLowerCase();
+                if (!lbl || /upgrade|nâng cấp|buy|mua|subscribe|đăng ký|get credits|nhận tín dụng/.test(lbl)) return false;
+                return /^(close|đóng|dismiss|cancel|hủy|huỷ|skip|bỏ qua|not now|để sau|got it|đã hiểu|ok)$/.test(lbl)
+                    || /(close|đóng|dismiss|cancel|hủy|huỷ|not now|để sau)/.test(lbl);
+            });
+            if (closeBtn) {
+                try { closeBtn.click(); return true; } catch (e) {}
+            }
+        }
+        const backdrop = document.querySelector('.cdk-overlay-backdrop.cdk-overlay-backdrop-showing');
+        if (backdrop && isVis(backdrop)) {
+            try { backdrop.click(); return true; } catch (e) {}
+        }
+        return false;
     """
     try:
         driver.execute_script(script)
@@ -874,7 +955,7 @@ def _select_flow_model(driver: Any, desired_model: str) -> str:
             '.cdk-overlay-container .mat-mdc-menu-panel button[role="menuitem"], .cdk-overlay-container [role="menuitem"], [role="option"], [role="listbox"] li, div[role="menu"] button'
         )).filter(el => {
             const r = el.getBoundingClientRect();
-            return r.width > 0 && r.height > 0 && !el.disabled;
+            return r.width > 0 && r.height > 0 && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
         });
         return opts.map((el, idx) => ({
             idx: idx,
@@ -906,7 +987,7 @@ def _select_flow_model(driver: Any, desired_model: str) -> str:
                 '.cdk-overlay-container .mat-mdc-menu-panel button[role="menuitem"], .cdk-overlay-container [role="menuitem"], [role="option"], [role="listbox"] li, div[role="menu"] button'
             )).filter(el => {
                 const r = el.getBoundingClientRect();
-                return r.width > 0 && r.height > 0 && !el.disabled;
+                return r.width > 0 && r.height > 0 && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
             });
             if (opts[targetIdx]) {
                 opts[targetIdx].scrollIntoView({block: 'center'});
@@ -1203,7 +1284,7 @@ def submit_flow_prompt(driver: Any) -> bool:
     return False
 
 
-def _wait_composer_cleared(driver: Any, timeout: float = 2.5) -> None:
+def _wait_composer_cleared(driver: Any, timeout: float = 2.5) -> bool:
     """Wait briefly until the Flow prompt composer clears after submit so sequential submits never concatenate."""
     script = """
         const isSidebar = el => !!el.closest('aside, nav, header');
@@ -1218,10 +1299,11 @@ def _wait_composer_cleared(driver: Any, timeout: float = 2.5) -> None:
     while time.monotonic() < deadline:
         try:
             if driver.execute_script(script):
-                return
+                return True
         except Exception:
-            return
+            return False
         time.sleep(0.2)
+    return False
 
 
 def _mark_video_card_downloaded(driver: Any, video_item: dict[str, Any]) -> None:
@@ -1607,12 +1689,13 @@ def count_flow_failed_cards(driver: Any) -> tuple[int, str]:
 def check_flow_page_errors(driver: Any, *, known_failed_cards: int = 0) -> tuple[str, str]:
     """Check visible alerts/toasts/dialogs and failed cards on Google Flow.
 
-    Returns `(error_type, message)` where `error_type` is `""`, `"quota"`, `"session"`,
-    `"policy"`, `"queue_full"`, or `"unusual_activity"`.
+    Returns `(error_type, message)` where `error_type` is `""`, `"quota"`,
+    `"credits"`, `"credits_dialog"`, `"session"`, `"policy"`, `"queue_full"`,
+    or `"unusual_activity"`.
     """
     cur_url = str(getattr(driver, "current_url", "") or "")
     script = _FLOW_COUNT_CARDS_JS_HELPER + """
-        const selectors = [
+        const alertSelectors = [
             '[role="alert"]',
             'mat-snack-bar-container',
             '.mdc-snackbar',
@@ -1623,15 +1706,24 @@ def check_flow_page_errors(driver: Any, *, known_failed_cards: int = 0) -> tuple
             '[data-testid*="error" i]',
             '[data-testid*="toast" i]',
             '.toast',
-            '.text-destructive',
-            '[role="dialog"]'
+            '.text-destructive'
         ];
         const msgs = [];
-        for (const el of document.querySelectorAll(selectors.join(','))) {
+        for (const el of document.querySelectorAll(alertSelectors.join(','))) {
             const r = el.getBoundingClientRect();
             if (r.width <= 0 && r.height <= 0 && el.getAttribute('role') !== 'alert') continue;
+            const isToast = el.getAttribute('role') === 'alert'
+                || !!el.closest('mat-snack-bar-container, .mdc-snackbar, [data-sonner-toast], .toast');
+            if (!isToast && el.closest('header, nav, aside, .settings-content')) continue;
             const txt = (el.innerText || '').trim();
             if (txt) msgs.push(txt);
+        }
+        const dialogMsgs = [];
+        for (const dlg of document.querySelectorAll('[role="dialog"]')) {
+            const r = dlg.getBoundingClientRect();
+            if (r.width <= 0 && r.height <= 0) continue;
+            const txt = (dlg.innerText || '').trim();
+            if (txt) dialogMsgs.push(txt);
         }
         let failedCardCount = 0;
         let failedCardSnippet = '';
@@ -1646,12 +1738,14 @@ def check_flow_page_errors(driver: Any, *, known_failed_cards: int = 0) -> tuple
         const bodyTop = (document.body && document.body.innerText) ? document.body.innerText.slice(0, 2500) : '';
         return {
             alerts: msgs,
+            dialogs: dialogMsgs,
             body: bodyTop,
             failedCardCount: failedCardCount,
             failedCardSnippet: failedCardSnippet
         };
     """
     alerts_text = ""
+    dialogs_text = ""
     body_text = ""
     failed_card_count = 0
     failed_card_snippet = ""
@@ -1659,33 +1753,46 @@ def check_flow_page_errors(driver: Any, *, known_failed_cards: int = 0) -> tuple
         res = driver.execute_script(script)
         if isinstance(res, dict):
             alerts_text = "\n".join(str(x) for x in (res.get("alerts") or []))
+            dialogs_text = "\n".join(str(x) for x in (res.get("dialogs") or []))
             body_text = str(res.get("body") or "")
             failed_card_count = int(res.get("failedCardCount") or 0)
             failed_card_snippet = str(res.get("failedCardSnippet") or "")
     except Exception:
         pass
 
-    combined = f"{alerts_text}\n{body_text}".strip()
+    all_alerts_text = "\n".join(x for x in (alerts_text, dialogs_text) if x).strip()
+    combined = f"{all_alerts_text}\n{body_text}".strip()
     if is_veo_session_expired(cur_url, body_text):
         return "session", "Phiên Google Flow đã hết hạn hoặc bị đăng xuất."
-    if alerts_text and is_veo_queue_full_error(alerts_text):
-        snippet = alerts_text.strip().splitlines()[0][:140]
+    if all_alerts_text and is_veo_queue_full_error(all_alerts_text):
+        snippet = all_alerts_text.splitlines()[0][:140]
         return "queue_full", snippet
-    if is_veo_quota_exhausted(combined):
-        snippet = (alerts_text or combined).strip().splitlines()[0][:140]
-        return "quota", f"Tài khoản hết tín dụng / chạm giới hạn Veo: {snippet}"
-    if alerts_text and is_veo_policy_error(alerts_text):
-        return "policy", f"Prompt bị Google Flow từ chối / lỗi tạo: {alerts_text.strip()[:140]}"
+    if is_veo_hard_quota_limit(combined):
+        source = all_alerts_text if (all_alerts_text and is_veo_hard_quota_limit(all_alerts_text)) else body_text
+        snippet = _extract_matching_line(source, _VEO_HARD_QUOTA_MARKERS)
+        return "quota", f"Tài khoản chạm giới hạn lượt tạo Veo: {snippet}"
+    if dialogs_text and is_veo_credit_exhausted(dialogs_text):
+        snippet = _extract_matching_line(dialogs_text, _VEO_CREDIT_EXHAUSTION_MARKERS)
+        return "credits_dialog", f"Tài khoản hết tín dụng Veo: {snippet}"
+    if alerts_text and is_veo_credit_exhausted(alerts_text):
+        snippet = _extract_matching_line(alerts_text, _VEO_CREDIT_EXHAUSTION_MARKERS)
+        return "credits", f"Tài khoản hết tín dụng Veo: {snippet}"
+    if all_alerts_text and is_veo_policy_error(all_alerts_text):
+        return "policy", f"Prompt bị Google Flow từ chối / lỗi tạo: {all_alerts_text[:140]}"
 
-    body_low = body_text.lower()
-    explicit_body_unusual = any(
-        m in body_low
-        for m in ("hoạt động bất thường", "hành vi bất thường", "lưu lượng truy cập bất thường", "unusual activity", "suspicious activity")
+    explicit_unusual_markers = (
+        "hoạt động bất thường",
+        "hành vi bất thường",
+        "lưu lượng truy cập bất thường",
+        "unusual activity",
+        "suspicious activity",
     )
+    body_low = body_text.lower()
+    explicit_body_unusual = any(m in body_low for m in explicit_unusual_markers)
     if alerts_text and is_veo_unusual_activity_error(alerts_text):
         return "unusual_activity", alerts_text.strip().splitlines()[0][:140]
     if explicit_body_unusual:
-        return "unusual_activity", body_text.strip().splitlines()[0][:140]
+        return "unusual_activity", _extract_matching_line(body_text, explicit_unusual_markers)
     if failed_card_count > int(known_failed_cards or 0):
         return "unusual_activity", failed_card_snippet or f"Phát hiện thẻ tạo video thất bại mới ({failed_card_count})."
     return "", ""
@@ -1754,7 +1861,7 @@ def wait_for_flow_videos_ready(
             return []
 
         err_kind, err_msg = check_flow_page_errors(driver)
-        if err_kind == "quota":
+        if err_kind in ("quota", "credits", "credits_dialog"):
             raise VeoQuotaExceededError(err_msg)
         if err_kind == "session":
             raise VeoSessionExpiredError(err_msg)
@@ -2674,19 +2781,31 @@ class VeoFlowBatchRunnerThread(QThread):
                         log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
                     ):
                         raise RuntimeError("Không mở được Dự án mới trên Google Flow.")
+                    account_settings = replace(self.settings)
+                    lower_priority_fallback_attempted = False
+                    lower_priority_verified = False
+                    logged_zero_credit_notice = False
+
                     applied_cfg = apply_flow_settings(
                         driver,
-                        self.settings,
+                        account_settings,
                         log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
                     )
-                    if not applied_cfg:
+                    need_cfg_retry = not applied_cfg or (
+                        is_lower_priority_veo_model(account_settings.model)
+                        and not is_lower_priority_veo_model(str((applied_cfg or {}).get("model") or ""))
+                    )
+                    if need_cfg_retry:
                         self.log_signal.emit(f"⚠ [{tag}]: Chưa xác nhận được bảng cài đặt Flow, thử lại 1 lần...")
                         time.sleep(1.5)
-                        apply_flow_settings(
+                        applied_cfg = apply_flow_settings(
                             driver,
-                            self.settings,
+                            account_settings,
                             log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
                         )
+                    lower_priority_verified = is_lower_priority_veo_model(
+                        str((applied_cfg or {}).get("model") or "")
+                    )
 
                     expected_per_prompt = max(1, min(4, int(self.settings.outputs_per_prompt or 1)))
                     gen_timeout = float(self.settings.generation_timeout or 900.0)
@@ -2900,7 +3019,7 @@ class VeoFlowBatchRunnerThread(QThread):
 
                         recovered = recover_flow_workspace_via_f5(
                             driver,
-                            self.settings,
+                            account_settings,
                             start_url=start_url,
                             log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
                         )
@@ -2930,6 +3049,43 @@ class VeoFlowBatchRunnerThread(QThread):
                             f"(đang chạy: {len(in_flight)}/{pipeline_limit})."
                         )
                         return True
+
+                    def _try_fallback_to_lower_priority_model(reason_msg: str) -> bool:
+                        nonlocal account_settings, lower_priority_verified, lower_priority_fallback_attempted
+                        if lower_priority_fallback_attempted:
+                            return False
+                        lower_priority_fallback_attempted = True
+                        _dismiss_flow_dialogs(driver)
+                        time.sleep(0.4)
+                        fallback_settings = replace(account_settings, model=VEO_LOW_PRIORITY_FALLBACK_MODEL)
+                        if is_lower_priority_veo_model(account_settings.model):
+                            self.log_signal.emit(
+                                f"ℹ [{tag}]: {reason_msg} — đang xác nhận lại model {VEO_LOW_PRIORITY_FALLBACK_MODEL} (0 tín dụng) để chạy tiếp..."
+                            )
+                        else:
+                            self.log_signal.emit(
+                                f"🔄 [{tag}]: {reason_msg} — tự động chuyển từ {account_settings.model} sang "
+                                f"{VEO_LOW_PRIORITY_FALLBACK_MODEL} (0 tín dụng) để chạy tiếp!"
+                            )
+                        applied_fb = apply_flow_settings(
+                            driver,
+                            fallback_settings,
+                            log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
+                        )
+                        chosen_fb = str((applied_fb or {}).get("model") or "")
+                        if is_lower_priority_veo_model(chosen_fb):
+                            account_settings = fallback_settings
+                            lower_priority_verified = True
+                            self.account_status_signal.emit(
+                                acc.account_id,
+                                "running",
+                                "▶ Đang chạy (Lite Lower Priority)",
+                            )
+                            return True
+                        self.log_signal.emit(
+                            f"⚠ [{tag}]: Tài khoản không hỗ trợ hoặc không chọn được {VEO_LOW_PRIORITY_FALLBACK_MODEL} (hiện tại: {chosen_fb or 'N/A'})."
+                        )
+                        return False
 
                     while not self._stopped:
                         while self._paused and not self._stopped:
@@ -2969,13 +3125,17 @@ class VeoFlowBatchRunnerThread(QThread):
                                 ):
                                     raise RuntimeError("Không tìm thấy khung nhập prompt trên Google Flow.")
                                 if was_on_dashboard:
-                                    apply_flow_settings(
+                                    applied_dash = apply_flow_settings(
                                         driver,
-                                        self.settings,
+                                        account_settings,
                                         log_cb=lambda m: self.log_signal.emit(f"[{tag}]: {m}"),
                                     )
+                                    if isinstance(applied_dash, dict) and applied_dash.get("model"):
+                                        lower_priority_verified = is_lower_priority_veo_model(
+                                            str(applied_dash.get("model") or "")
+                                        )
 
-                                if image_path is not None and self.settings.mode == "frames":
+                                if image_path is not None and account_settings.mode == "frames":
                                     attach_flow_reference_image(
                                         driver,
                                         image_path,
@@ -2988,7 +3148,7 @@ class VeoFlowBatchRunnerThread(QThread):
 
                                 if not submit_flow_prompt(driver):
                                     raise RuntimeError("Không bấm được nút Tạo/Gửi prompt trên Google Flow.")
-                                _wait_composer_cleared(driver, timeout=2.5)
+                                composer_cleared = bool(_wait_composer_cleared(driver, timeout=2.5))
 
                                 err_kind, err_msg = check_flow_page_errors(driver, known_failed_cards=known_failed_cards)
                                 if err_kind == "queue_full":
@@ -2999,6 +3159,24 @@ class VeoFlowBatchRunnerThread(QThread):
                                         f"chờ 1 video xong rồi gửi tiếp..."
                                     )
                                     break
+                                if err_kind in ("credits", "credits_dialog"):
+                                    if (
+                                        err_kind == "credits"
+                                        and is_lower_priority_veo_model(account_settings.model)
+                                        and lower_priority_verified
+                                        and composer_cleared
+                                    ):
+                                        if not logged_zero_credit_notice:
+                                            logged_zero_credit_notice = True
+                                            self.log_signal.emit(
+                                                f"ℹ [{tag}]: Tài khoản hết tín dụng nhưng đang chạy {account_settings.model} (0 tín dụng) — tiếp tục farm."
+                                            )
+                                    elif _try_fallback_to_lower_priority_model(err_msg):
+                                        with queue_lock:
+                                            work_queue.insert(0, (prompt_id, prompt_text, image_path, retries))
+                                        continue
+                                    else:
+                                        raise VeoQuotaExceededError(err_msg)
                                 if err_kind == "quota":
                                     raise VeoQuotaExceededError(err_msg)
                                 if err_kind == "session":
@@ -3089,6 +3267,35 @@ class VeoFlowBatchRunnerThread(QThread):
                                 continue
 
                             err_kind, err_msg = check_flow_page_errors(driver, known_failed_cards=known_failed_cards)
+                            if err_kind in ("credits", "credits_dialog"):
+                                if (
+                                    err_kind == "credits"
+                                    and is_lower_priority_veo_model(account_settings.model)
+                                    and lower_priority_verified
+                                ):
+                                    if not logged_zero_credit_notice:
+                                        logged_zero_credit_notice = True
+                                        self.log_signal.emit(
+                                            f"ℹ [{tag}]: Tài khoản hết tín dụng nhưng đang chạy {account_settings.model} (0 tín dụng) — tiếp tục farm."
+                                        )
+                                elif _try_fallback_to_lower_priority_model(err_msg):
+                                    _harvest_unsaved_videos(re_stamp_known=False)
+                                    active_gen_count = count_flow_generating_cards(driver)
+                                    while len(in_flight) > active_gen_count:
+                                        dropped_job = in_flight.pop()
+                                        with queue_lock:
+                                            work_queue.insert(
+                                                0,
+                                                (
+                                                    dropped_job["prompt_id"],
+                                                    dropped_job["prompt_text"],
+                                                    dropped_job["image_path"],
+                                                    int(dropped_job.get("retries") or 0),
+                                                ),
+                                            )
+                                    break
+                                else:
+                                    err_kind = "quota"
                             if err_kind in ("quota", "session"):
                                 for rem_job in reversed(in_flight):
                                     _requeue_job(rem_job)
