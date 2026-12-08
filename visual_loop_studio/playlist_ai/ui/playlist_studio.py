@@ -617,7 +617,7 @@ class PlaylistStudioPage(QWidget):
     def _on_mp3_folder_changed(self, text: str) -> None:
         path = Path(text.strip())
         if path.is_dir():
-            self.tracks = scan_mp3_folder(path)
+            self.tracks = scan_mp3_folder(path, ffprobe_path=self.settings.ffprobe_path or "ffprobe")
             self.tracks_count_lbl.setText(f"✔ Đã tìm thấy {len(self.tracks)} bài hát .mp3")
             setattr(self.settings, "playlist_last_mp3_folder", str(path))
             self.settings_changed.emit()
@@ -937,6 +937,7 @@ class PlaylistStudioPage(QWidget):
             output_dir=out_folder,
             conflict_mode=conflict_mode,
             ffmpeg_path=self.settings.ffmpeg_path or "ffmpeg",
+            ffprobe_path=self.settings.ffprobe_path or "ffprobe",
         )
         self.runner.job_status_changed.connect(self._on_job_status_changed)
         self.runner.log_signal.connect(self._log)
@@ -1009,6 +1010,7 @@ class PlaylistStudioPage(QWidget):
             output_dir=out_folder,
             conflict_mode=conflict_mode,
             ffmpeg_path=self.settings.ffmpeg_path or "ffmpeg",
+            ffprobe_path=self.settings.ffprobe_path or "ffprobe",
         )
         self.runner.job_status_changed.connect(self._on_job_status_changed)
         self.runner.log_signal.connect(self._log)

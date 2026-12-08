@@ -11,6 +11,7 @@ from PySide6.QtCore import QObject, QThread, Signal
 
 from playlist_ai.core.file_namer import ConflictResolution, resolve_output_file_path
 from playlist_ai.core.prompt_parser import MappedItem
+from playlist_ai.core.track_scanner import extract_track_duration
 from playlist_ai.core.youtube_thumb import fetch_and_save_youtube_thumbnail
 from playlist_ai.providers.base import CookieExpiredError, IProvider, ProviderError
 from utils.config import read_json, write_json
@@ -93,6 +94,7 @@ class JobState:
     output_video_path: str = ""
     retry_count: int = 0
     duration_seconds: int = 5
+    track_duration: float = 0.0
     width: int = 1280
     height: int = 704
     keep_thumbnail: bool = True
@@ -164,6 +166,7 @@ class JobQueueManager:
                     final_prompt=item.final_prompt,
                     provider_key=provider_key,
                     duration_seconds=duration_seconds,
+                    track_duration=float(getattr(item.track, "duration", 0.0) or 0.0),
                     width=width,
                     height=height,
                     keep_thumbnail=keep_thumbnail,
@@ -205,6 +208,7 @@ class PlaylistBatchRunner(QThread):
         output_dir: str | Path,
         conflict_mode: ConflictResolution = "suffix",
         ffmpeg_path: str = "ffmpeg",
+        ffprobe_path: str = "ffprobe",
     ):
         super().__init__()
         self.queue_manager = queue_manager
@@ -212,6 +216,7 @@ class PlaylistBatchRunner(QThread):
         self.output_dir = Path(output_dir).resolve()
         self.conflict_mode = conflict_mode
         self.ffmpeg_path = ffmpeg_path or "ffmpeg"
+        self.ffprobe_path = ffprobe_path or "ffprobe"
         self._paused = False
         self._stopped = False
         self._single_job_retry_id: Optional[str] = None
@@ -338,7 +343,21 @@ class PlaylistBatchRunner(QThread):
                     self.log_signal.emit(f"🔍 [{idx}/{total}] Đang tìm video và tải thumbnail YouTube cho bài '{job.track_title}'...")
                     self.progress_signal.emit(10, f"[{idx}/{total}] Tìm YouTube: {job.track_title}")
 
-                    fetched = fetch_and_save_youtube_thumbnail(job.track_title, output_path=thumb_dest)
+                    source_filename = Path(job.track_file).name if job.track_file else ""
+                    track_dur = float(getattr(job, "track_duration", 0.0) or 0.0)
+                    if track_dur <= 0 and job.track_file and Path(job.track_file).is_file():
+                        track_dur = extract_track_duration(Path(job.track_file), ffprobe_path=self.ffprobe_path)
+                        if track_dur > 0:
+                            job.track_duration = track_dur
+                            self.queue_manager.save()
+
+                    fetched = fetch_and_save_youtube_thumbnail(
+                        job.track_title,
+                        output_path=thumb_dest,
+                        source_title=source_filename,
+                        duration_seconds=track_dur if track_dur > 0 else None,
+                        log_cb=lambda m: self.log_signal.emit(f"   {m}"),
+                    )
                     if fetched and fetched.is_file() and fetched.stat().st_size > 2048:
                         img_path = fetched
                         job.cached_image_path = str(fetched)

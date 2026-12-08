@@ -493,6 +493,235 @@ class TestPlaylistAI(unittest.TestCase):
                 mock_start_j.assert_called_once()
                 self.assertEqual(qm.jobs[0].status, "Hoàn thành")
 
+    def test_reference_id_and_query_cleaning(self):
+        from playlist_ai.core.youtube_thumb import clean_youtube_search_query, extract_reference_video_id
+
+        self.assertEqual(extract_reference_video_id("01. Chill Beat [ZoHtnOPSE80].mp3"), "ZoHtnOPSE80")
+        self.assertEqual(extract_reference_video_id("Song Title [Abc123_-XYZ].flac"), "Abc123_-XYZ")
+        self.assertEqual(extract_reference_video_id("Song Title [Abc123_-XYZ]"), "Abc123_-XYZ")
+        self.assertEqual(extract_reference_video_id("Plain Song Title.mp3"), "")
+
+        self.assertEqual(clean_youtube_search_query("Song Title [Abc123_-XYZ].mp3"), "Song Title")
+        self.assertEqual(clean_youtube_search_query("Song Title.wav"), "Song Title")
+        self.assertEqual(clean_youtube_search_query("Acoustic Cafe [ZoHtnOPSE80]"), "Acoustic Cafe")
+
+    def test_search_youtube_priority_1_direct_id_bypasses_search(self):
+        import json as _json
+        from playlist_ai.core.youtube_thumb import search_youtube_first_video
+
+        watch_payload = {
+            "playabilityStatus": {"status": "OK"},
+            "videoDetails": {
+                "videoId": "ZoHtnOPSE80",
+                "title": "Matched By ID",
+                "lengthSeconds": "900",
+                "thumbnail": {
+                    "thumbnails": [
+                        {"url": "https://i.ytimg.com/vi/ZoHtnOPSE80/hqdefault.jpg", "width": 480},
+                        {"url": "https://i.ytimg.com/vi/ZoHtnOPSE80/maxresdefault.jpg", "width": 1280},
+                    ]
+                },
+            },
+        }
+        watch_html = f"<script>var ytInitialPlayerResponse = {_json.dumps(watch_payload)};</script>"
+        seen_urls: list[str] = []
+
+        def fake_fetch(url: str, timeout: int = 12):
+            seen_urls.append(url)
+            return watch_html
+
+        with patch("playlist_ai.core.youtube_thumb._fetch_html", side_effect=fake_fetch):
+            res = search_youtube_first_video(
+                "Different Title",
+                source_title="01 - My Song [ZoHtnOPSE80].mp3",
+                duration_seconds=60.0,
+            )
+
+        self.assertIsNotNone(res)
+        self.assertEqual(res["video_id"], "ZoHtnOPSE80")
+        self.assertEqual(res["selection"], "id")
+        self.assertEqual(res["thumbnails"][0], "https://i.ytimg.com/vi/ZoHtnOPSE80/maxresdefault.jpg")
+        self.assertEqual(seen_urls, ["https://www.youtube.com/watch?v=ZoHtnOPSE80"])
+
+    def test_search_youtube_priority_2_duration_match_and_fallbacks(self):
+        import json as _json
+        from playlist_ai.core.youtube_thumb import search_youtube_first_video
+
+        def make_search_html(contents: list[dict]) -> str:
+            payload = {
+                "contents": {
+                    "twoColumnSearchResultsRenderer": {
+                        "primaryContents": {
+                            "sectionListRenderer": {
+                                "contents": [{"itemSectionRenderer": {"contents": contents}}]
+                            }
+                        }
+                    }
+                }
+            }
+            return f"<script>var ytInitialData = {_json.dumps(payload)};</script>"
+
+        def make_watch_html(vid: str, length_sec: float | None, status: str = "OK") -> str:
+            details: dict = {"videoId": vid, "title": f"Title {vid}", "thumbnail": {"thumbnails": []}}
+            if length_sec is not None:
+                details["lengthSeconds"] = str(length_sec)
+            return f"<script>var ytInitialPlayerResponse = {_json.dumps({'playabilityStatus': {'status': status}, 'videoDetails': details})};</script>"
+
+        # 1. Unavailable filename ID falls back to search and selects <2s duration match
+        search_html = make_search_html([
+            {"adSlotRenderer": {"videoId": "AdSkip12345"}},
+            {"shortsLockupViewModel": {"entityId": "ShortSkip11"}},
+            {
+                "lockupViewModel": {
+                    "contentId": "PLplaylist99",
+                    "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+                    "contentImage": {"collectionThumbnailViewModel": {}},
+                }
+            },
+            {"videoRenderer": {"videoId": "FirstVid001", "lengthText": {"simpleText": "1:30"}}},
+            {
+                "lockupViewModel": {
+                    "contentId": "MatchVid002",
+                    "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                    "contentImage": {
+                        "thumbnailViewModel": {
+                            "image": {"sources": [{"url": "https://i.ytimg.com/vi/MatchVid002/hqdefault.jpg"}]},
+                            "overlays": [{"thumbnailBottomOverlayViewModel": {"badges": [{"thumbnailBadgeViewModel": {"text": "1:00"}}]}}],
+                        }
+                    },
+                    "metadata": {"lockupMetadataViewModel": {"title": {"content": "Exact 60s Lockup"}}},
+                }
+            },
+        ])
+
+        def router_unavailable_id(url: str, timeout: int = 12):
+            if "v=BadId123456" in url:
+                return make_watch_html("BadId123456", 60, status="ERROR")
+            if "search_query=" in url:
+                return search_html
+            if "v=MatchVid002" in url:
+                return make_watch_html("MatchVid002", 60.4)
+            return make_watch_html("FirstVid001", 90)
+
+        with patch("playlist_ai.core.youtube_thumb._fetch_html", side_effect=router_unavailable_id):
+            res = search_youtube_first_video(
+                "Chill Track",
+                source_title="Chill Track [BadId123456].mp3",
+                duration_seconds=60.0,
+            )
+        self.assertIsNotNone(res)
+        self.assertEqual(res["video_id"], "MatchVid002")
+        self.assertEqual(res["selection"], "duration")
+        self.assertAlmostEqual(res["duration_delta_seconds"], 0.4, places=2)
+
+        # 2. Strict <2s boundary: 58 and 62 fall back to first; 58.001 and 61.999 match duration
+        for cand_sec, expected_method in ((58.0, "first"), (58.001, "duration"), (61.999, "duration"), (62.0, "first")):
+            with self.subTest(cand_sec=cand_sec):
+                s_html = make_search_html([
+                    {"videoRenderer": {"videoId": "FirstVid001", "lengthText": {"simpleText": "1:30"}}},
+                    {"videoRenderer": {"videoId": "MatchVid002", "lengthSeconds": str(cand_sec)}},
+                ])
+
+                def boundary_router(url: str, timeout: int = 12, _s=s_html, _sec=cand_sec):
+                    if "search_query=" in url:
+                        return _s
+                    if "v=MatchVid002" in url:
+                        return make_watch_html("MatchVid002", _sec)
+                    return make_watch_html("FirstVid001", 90)
+
+                with patch("playlist_ai.core.youtube_thumb._fetch_html", side_effect=boundary_router):
+                    r_b = search_youtube_first_video("Song", duration_seconds=60.0)
+                self.assertEqual(r_b["selection"], expected_method)
+
+        # 3. Search badge mismatch on watch page rejects false candidate and picks next valid match; missing badge resolves via watch
+        s_html_verify = make_search_html([
+            {"videoRenderer": {"videoId": "FalseVid001", "lengthText": {"simpleText": "1:00"}}},
+            {"videoRenderer": {"videoId": "NoBadge0002"}},
+            {"videoRenderer": {"videoId": "TrueVid0003", "lengthText": {"simpleText": "1:01"}}},
+        ])
+
+        def verify_router(url: str, timeout: int = 12):
+            if "search_query=" in url:
+                return s_html_verify
+            if "v=FalseVid001" in url:
+                return make_watch_html("FalseVid001", 500)
+            if "v=TrueVid0003" in url:
+                return make_watch_html("TrueVid0003", 61)
+            return make_watch_html("NoBadge0002", 95)
+
+        with patch("playlist_ai.core.youtube_thumb._fetch_html", side_effect=verify_router):
+            r_v = search_youtube_first_video("Song", duration_seconds=60.0)
+        self.assertEqual(r_v["video_id"], "TrueVid0003")
+        self.assertEqual(r_v["selection"], "duration")
+
+        # Missing badge resolved via watch page
+        s_html_nobadge = make_search_html([
+            {"videoRenderer": {"videoId": "FirstVid001", "lengthText": {"simpleText": "1:30"}}},
+            {"videoRenderer": {"videoId": "NoBadge0002"}},
+        ])
+
+        def nobadge_router(url: str, timeout: int = 12):
+            if "search_query=" in url:
+                return s_html_nobadge
+            if "v=NoBadge0002" in url:
+                return make_watch_html("NoBadge0002", 60.2)
+            return make_watch_html("FirstVid001", 90)
+
+        with patch("playlist_ai.core.youtube_thumb._fetch_html", side_effect=nobadge_router):
+            r_nb = search_youtube_first_video("Song", duration_seconds=60.0)
+        self.assertEqual(r_nb["video_id"], "NoBadge0002")
+        self.assertEqual(r_nb["selection"], "duration")
+
+        # 4. Priority 3: missing/invalid target duration falls back to first result
+        for bad_dur in (None, 0, -5, float("nan"), float("inf")):
+            with self.subTest(bad_dur=bad_dur), patch("playlist_ai.core.youtube_thumb._fetch_html", return_value=search_html):
+                r_first = search_youtube_first_video("Song", duration_seconds=bad_dur)
+            self.assertEqual(r_first["video_id"], "FirstVid001")
+            self.assertEqual(r_first["selection"], "first")
+
+    def test_batch_runner_passes_source_filename_and_track_duration_not_clip_duration(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            out_dir = tmp / "output"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            mp3_file = tmp / "01. Midnight Rain [ZoHtnOPSE80].mp3"
+            mp3_file.write_bytes(b"fake_mp3")
+
+            qm = JobQueueManager(state_file=tmp / "state.json")
+            track = TrackInfo(index=1, file_path=mp3_file, title="Midnight Rain", duration=215.5)
+            mapped = [MappedItem(index=1, track=track, raw_prompt="[YouTube Thumbnail Auto]", final_prompt="Master Prompt")]
+            qm.set_jobs_from_mapped_items(mapped, provider_key="muse", duration_seconds=5, source_type="youtube")
+
+            mock_provider = MagicMock()
+            mock_provider.display_name = "Muse AI"
+            mock_provider.key = "muse"
+
+            def fake_i2v(image_path, prompt, **kwargs):
+                target = kwargs.get("output_path") or (out_dir / "out.mp4")
+                Path(target).write_bytes(b"v" * 15000)
+                return target
+
+            mock_provider.image_to_video.side_effect = fake_i2v
+            captured_calls: list[dict] = []
+
+            def fake_fetch(title, output_path, **kwargs):
+                captured_calls.append({"title": title, **kwargs})
+                Path(output_path).write_bytes(b"p" * 5000)
+                return Path(output_path)
+
+            with patch("playlist_ai.core.job_queue.fetch_and_save_youtube_thumbnail", side_effect=fake_fetch):
+                runner = PlaylistBatchRunner(
+                    queue_manager=qm,
+                    providers={"muse": mock_provider},
+                    output_dir=out_dir,
+                )
+                runner.run()
+
+            self.assertEqual(len(captured_calls), 1)
+            self.assertEqual(captured_calls[0]["title"], "Midnight Rain")
+            self.assertEqual(captured_calls[0]["source_title"], "01. Midnight Rain [ZoHtnOPSE80].mp3")
+            self.assertAlmostEqual(captured_calls[0]["duration_seconds"], 215.5, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

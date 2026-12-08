@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -64,8 +65,37 @@ def extract_track_title(file_path: Path) -> str:
     return _clean_title_from_filename(stem)
 
 
-def scan_mp3_folder(folder_path: str | Path) -> List[TrackInfo]:
-    """Quét thư mục lấy danh sách các file MP3 và trích xuất title tương ứng."""
+def extract_track_duration(file_path: Path, ffprobe_path: str = "ffprobe") -> float:
+    """Đọc thời lượng bài nhạc (giây) qua mutagen hoặc ffprobe; trả về 0.0 nếu không đọc được."""
+    target = Path(file_path)
+    if not target.is_file():
+        return 0.0
+
+    try:
+        import mutagen  # type: ignore
+
+        audio = mutagen.File(str(target))
+        length = float(getattr(getattr(audio, "info", None), "length", 0.0) or 0.0)
+        if math.isfinite(length) and length > 0:
+            return length
+    except Exception:
+        pass
+
+    try:
+        from render.ffprobe import probe_media
+
+        info = probe_media(str(target), ffprobe=ffprobe_path or "ffprobe")
+        dur = float(getattr(info, "duration", 0.0) or 0.0)
+        if math.isfinite(dur) and dur > 0:
+            return dur
+    except Exception:
+        pass
+
+    return 0.0
+
+
+def scan_mp3_folder(folder_path: str | Path, ffprobe_path: str = "ffprobe") -> List[TrackInfo]:
+    """Quét thư mục lấy danh sách các file MP3 và trích xuất title + thời lượng tương ứng."""
     folder = Path(folder_path).resolve()
     if not folder.is_dir():
         return []
@@ -82,12 +112,14 @@ def scan_mp3_folder(folder_path: str | Path) -> List[TrackInfo]:
     tracks: List[TrackInfo] = []
     for idx, f in enumerate(audio_files, start=1):
         title = extract_track_title(f)
+        duration = extract_track_duration(f, ffprobe_path=ffprobe_path)
         tracks.append(
             TrackInfo(
                 index=idx,
                 file_path=f,
                 filename=f.name,
                 title=title,
+                duration=duration,
             )
         )
     return tracks
