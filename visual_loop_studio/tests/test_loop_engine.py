@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,8 +9,8 @@ from unittest.mock import patch
 
 from models.loop_project import LoopProject
 from models.settings_model import AppSettings
-from render.ffmpeg import build_loop_job
-from render.ffprobe import MediaInfo
+from render.ffmpeg import build_loop_job, prepare_seamless_video
+from render.ffprobe import MediaInfo, probe_media
 
 
 class LoopEngineTests(unittest.TestCase):
@@ -161,6 +163,110 @@ class LoopEngineTests(unittest.TestCase):
             self.assertIn("volume=-2.5dB", filter_str)
             self.assertIn("volume=-18.0dB", filter_str)
             self.assertIn("amix=inputs=2", filter_str)
+
+    def test_match_source_bitrate_forwards_target_and_uses_bounded_reencode(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            video = root / "uhd_4k.mp4"
+            audio = root / "song.mp3"
+            video.write_bytes(b"video")
+            audio.write_bytes(b"audio")
+            info = MediaInfo(
+                str(video),
+                12.0,
+                True,
+                False,
+                video_codec="h264",
+                width=3840,
+                height=2160,
+                fps=29.97,
+                bitrate=10_000_000,
+                video_bitrate=10_000_000,
+            )
+
+            # Auto combo label passes source bitrate to seamless preparation and selects stream copy
+            proj_auto = LoopProject(
+                video=str(video),
+                main_audio=str(audio),
+                output_folder=str(root),
+                encoder="Auto (GPU tự động siêu tốc - Copy / QSV / NVENC)",
+                seamless_video=True,
+                match_source_bitrate=True,
+            )
+            with patch("render.ffmpeg.probe_media", return_value=info), patch(
+                "render.ffmpeg.main_audio_duration", return_value=1800.0
+            ), patch("render.ffmpeg.prepare_seamless_video", return_value=str(video)) as mock_prep:
+                job_auto = build_loop_job(proj_auto, AppSettings())
+            mock_prep.assert_called_once_with(
+                str(video),
+                12.0,
+                "ffmpeg",
+                target_bitrate_bps=10_000_000,
+            )
+            self.assertEqual(job_auto.command[job_auto.command.index("-c:v") + 1], "copy")
+
+            # Forced re-encode uses bounded VBR matching source 10 Mbps instead of unconstrained CRF/QSV quality
+            for requested, resolved in (("Intel QSV", "h264_qsv"), ("libx264", "libx264")):
+                proj_re = LoopProject(
+                    video=str(video),
+                    main_audio=str(audio),
+                    output_folder=str(root),
+                    encoder=requested,
+                    seamless_video=False,
+                    match_source_bitrate=True,
+                )
+                with patch("render.ffmpeg.probe_media", return_value=info), patch(
+                    "render.ffmpeg.main_audio_duration", return_value=120.0
+                ), patch("render.ffmpeg.resolve_encoder", return_value=resolved):
+                    job_re = build_loop_job(proj_re, AppSettings())
+                self.assertEqual(job_re.command[job_re.command.index("-b:v") + 1], "10000k")
+                self.assertEqual(job_re.command[job_re.command.index("-maxrate") + 1], "10800k")
+                self.assertEqual(job_re.command[job_re.command.index("-bufsize") + 1], "20000k")
+                self.assertNotIn("-crf", job_re.command)
+                self.assertNotIn("-global_quality", job_re.command)
+
+    def test_prepare_seamless_video_preserves_input_bitrate_and_cleans_legacy_cache(self):
+        ffmpeg_bin = shutil.which("ffmpeg")
+        ffprobe_bin = shutil.which("ffprobe")
+        if not ffmpeg_bin or not ffprobe_bin:
+            self.skipTest("ffmpeg/ffprobe not available in PATH")
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            cache_dir = root / "cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            legacy_cache = cache_dir / "seamless_v_old.mp4"
+            legacy_cache.write_bytes(b"bloated-cache")
+
+            src_mp4 = root / "src_1500k.mp4"
+            subprocess.run(
+                [
+                    ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:d=3.0",
+                    "-c:v", "libx264", "-preset", "veryfast",
+                    "-b:v", "1500k", "-maxrate", "1600k", "-bufsize", "3000k",
+                    "-pix_fmt", "yuv420p", str(src_mp4),
+                ],
+                check=True,
+            )
+
+            with patch("render.ffmpeg.CACHE_DIR", cache_dir), patch("render.ffmpeg.ensure_app_dirs"):
+                out_path = Path(
+                    prepare_seamless_video(
+                        str(src_mp4),
+                        3.0,
+                        ffmpeg_bin,
+                        target_bitrate_bps=1_500_000,
+                    )
+                )
+
+            self.assertFalse(legacy_cache.exists())
+            self.assertTrue(out_path.name.startswith("seamless_v2_"))
+            self.assertTrue(out_path.name.endswith("_1500k.mp4"))
+            self.assertTrue(out_path.is_file())
+            out_info = probe_media(str(out_path), ffprobe_bin)
+            calc_bps = (out_path.stat().st_size * 8.0) / max(0.5, out_info.duration)
+            self.assertLessEqual(calc_bps, 1_900_000)
 
 
 if __name__ == "__main__":

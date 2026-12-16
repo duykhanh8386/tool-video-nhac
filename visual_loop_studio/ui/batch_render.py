@@ -791,6 +791,7 @@ class BatchRenderPage(QWidget):
             duration_mode=dur_mode,
             custom_duration=cust_dur,
             seamless_video=True,
+            match_source_bitrate=True,
         )
 
         try:

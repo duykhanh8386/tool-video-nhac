@@ -35,6 +35,59 @@ def _filter_script(value: str) -> str:
     return str(path)
 
 
+def _resolve_source_video_bitrate_bps(video_info) -> int:
+    """Resolve input video bitrate in bps, falling back cleanly if stream metadata omits bit_rate."""
+    v_bps = int(getattr(video_info, "video_bitrate", 0) or 0)
+    if v_bps <= 0:
+        total_bps = int(getattr(video_info, "bitrate", 0) or 0)
+        a_bps = int(getattr(video_info, "audio_bitrate", 0) or 0)
+        if total_bps > 0:
+            if a_bps <= 0 and getattr(video_info, "has_audio", False):
+                a_bps = min(192_000, total_bps // 5)
+            v_bps = max(0, total_bps - min(a_bps, total_bps // 3)) or total_bps
+        elif getattr(video_info, "file_size", 0) > 65536 and getattr(video_info, "duration", 0) > 0:
+            est_total = int(round((float(video_info.file_size) * 8.0) / float(video_info.duration)))
+            if a_bps <= 0 and getattr(video_info, "has_audio", False):
+                a_bps = 192_000
+            v_bps = max(0, est_total - min(a_bps, est_total // 4)) or est_total
+        else:
+            w = int(getattr(video_info, "width", 0) or 0)
+            h = int(getattr(video_info, "height", 0) or 0)
+            max_dim, min_dim = max(w, h), min(w, h)
+            if max_dim >= 3840 or min_dim >= 2160:
+                v_bps = 10_000_000
+            elif max_dim >= 2560 or min_dim >= 1440:
+                v_bps = 6_500_000
+            elif max_dim >= 1920 or min_dim >= 1080:
+                v_bps = 4_500_000
+            else:
+                v_bps = 2_500_000
+    return max(400_000, int(v_bps))
+
+
+def _loop_video_encoding(encoder: str, target_bitrate_bps: int) -> list[str]:
+    """Encode re-encoded loop videos at the same bounded VBR bitrate as the input video."""
+    target_kbps = max(400, int(round(target_bitrate_bps / 1000.0)))
+    maxrate_kbps = max(target_kbps, int(round(target_kbps * 1.08)))
+    bufsize_kbps = max(target_kbps * 2, 1000)
+    rate_flags = ["-b:v", f"{target_kbps}k", "-maxrate", f"{maxrate_kbps}k", "-bufsize", f"{bufsize_kbps}k"]
+    if encoder == "copy":
+        return ["-c:v", "copy"]
+    if encoder == "libx264":
+        return ["-c:v", "libx264", "-preset", "veryfast", *rate_flags, "-threads", "0"]
+    if encoder == "hevc_nvenc":
+        return ["-c:v", "hevc_nvenc", "-preset", "p4", "-rc", "vbr", *rate_flags, "-tag:v", "hvc1"]
+    if encoder == "h264_nvenc":
+        return ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", *rate_flags]
+    if encoder == "h264_qsv":
+        return ["-c:v", "h264_qsv", "-preset", "veryfast", *rate_flags]
+    if encoder == "h264_amf":
+        return ["-c:v", "h264_amf", "-quality", "speed", *rate_flags]
+    if encoder == "h264_mf":
+        return ["-c:v", "h264_mf", "-b:v", f"{target_kbps}k"]
+    return ["-c:v", encoder, *rate_flags]
+
+
 def _video_encoding(encoder: str) -> list[str]:
     if encoder == "copy":
         return ["-c:v", "copy"]
@@ -83,7 +136,13 @@ def build_visual_job(project: VisualProject, settings: AppSettings) -> RenderJob
     return RenderJob(command, output, 60.0, "Visual 60 giây")
 
 
-def prepare_seamless_video(video_path: str, duration: float, ffmpeg: str) -> str:
+def prepare_seamless_video(
+    video_path: str,
+    duration: float,
+    ffmpeg: str,
+    *,
+    target_bitrate_bps: int | None = None,
+) -> str:
     """Creates a seamless crossfade loop clip so that each loop cycle transitions smoothly without hard cuts."""
     if duration < 2.0:
         return video_path
@@ -94,7 +153,20 @@ def prepare_seamless_video(video_path: str, duration: float, ffmpeg: str) -> str
         mtime = int(Path(video_path).stat().st_mtime)
     except Exception:
         mtime = 0
-    cache_file = CACHE_DIR / f"seamless_v_{stem}_{mtime}_{int(trans * 1000)}.mp4"
+
+    if target_bitrate_bps is not None and target_bitrate_bps > 0:
+        for legacy_cache in CACHE_DIR.glob("seamless_v_*.mp4"):
+            try:
+                legacy_cache.unlink(missing_ok=True)
+            except OSError:
+                pass
+        target_kbps = max(400, int(round(target_bitrate_bps / 1000.0)))
+        maxrate_kbps = max(target_kbps, int(round(target_kbps * 1.08)))
+        bufsize_kbps = max(target_kbps * 2, 1000)
+        cache_file = CACHE_DIR / f"seamless_v2_{stem}_{mtime}_{int(trans * 1000)}_{target_kbps}k.mp4"
+    else:
+        cache_file = CACHE_DIR / f"seamless_v_{stem}_{mtime}_{int(trans * 1000)}.mp4"
+
     if cache_file.exists() and cache_file.stat().st_size > 0:
         return str(cache_file)
 
@@ -107,14 +179,29 @@ def prepare_seamless_video(video_path: str, duration: float, ffmpeg: str) -> str
         f"[head][tail]xfade=transition=fade:duration={trans:.3f}:offset=0[trans]; "
         f"[body][trans]concat=n=2:v=1:a=0[vout]"
     )
-    cmd = [
-        ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", video_path,
-        "-filter_complex", filter_expr, "-map", "[vout]",
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
-        str(cache_file),
-    ]
+    if target_bitrate_bps is not None and target_bitrate_bps > 0:
+        cmd = [
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+            "-threads", "0", "-i", video_path,
+            "-filter_complex", filter_expr, "-map", "[vout]",
+            "-c:v", "libx264", "-preset", "veryfast",
+            "-b:v", f"{target_kbps}k",
+            "-maxrate", f"{maxrate_kbps}k",
+            "-bufsize", f"{bufsize_kbps}k",
+            "-pix_fmt", "yuv420p",
+            str(cache_file),
+        ]
+        timeout_sec = 300
+    else:
+        cmd = [
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", video_path,
+            "-filter_complex", filter_expr, "-map", "[vout]",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+            str(cache_file),
+        ]
+        timeout_sec = 60
     try:
-        res = subprocess.run(cmd, capture_output=True, timeout=60, check=False, **hidden_process_kwargs())
+        res = subprocess.run(cmd, capture_output=True, timeout=timeout_sec, check=False, **hidden_process_kwargs())
         if res.returncode == 0 and cache_file.exists() and cache_file.stat().st_size > 0:
             return str(cache_file)
     except Exception:
@@ -186,10 +273,24 @@ def build_loop_job(project: LoopProject, settings: AppSettings) -> RenderJob:
         raise ValueError("Background music không có audio stream.")
     output = unique_output(project.output_folder, project.output_name, "final", ".mp4")
 
+    source_video_bps = (
+        _resolve_source_video_bitrate_bps(video_info)
+        if getattr(project, "match_source_bitrate", False)
+        else None
+    )
+
     video_input = project.video
     is_seamless_prepared = False
     if project.seamless_video and video_info.duration and duration > video_info.duration and video_info.duration >= 2.0:
-        prepared = prepare_seamless_video(project.video, video_info.duration, settings.ffmpeg_path)
+        if source_video_bps is not None:
+            prepared = prepare_seamless_video(
+                project.video,
+                video_info.duration,
+                settings.ffmpeg_path,
+                target_bitrate_bps=source_video_bps,
+            )
+        else:
+            prepared = prepare_seamless_video(project.video, video_info.duration, settings.ffmpeg_path)
         if prepared != project.video:
             video_input = prepared
             is_seamless_prepared = True
@@ -201,8 +302,8 @@ def build_loop_job(project: LoopProject, settings: AppSettings) -> RenderJob:
 
     # Check whether Direct Stream Copy (VideoMusicLooper fast path) is possible
     enc_raw = str(project.encoder or "").strip().lower()
-    is_copy_requested = "copy" in enc_raw
-    is_auto = enc_raw in {"auto", ""}
+    is_auto = enc_raw in {"auto", ""} or enc_raw.startswith("auto ") or enc_raw.startswith("auto(")
+    is_copy_requested = (not is_auto) and ("copy" in enc_raw)
     keep_dimensions = (
         (project.resolution == "Keep source" or not project.resolution)
         and (project.fps == "Keep source" or not project.fps)
@@ -295,7 +396,8 @@ def build_loop_job(project: LoopProject, settings: AppSettings) -> RenderJob:
 
     filter_complex = f"[0:v]{','.join(video_filters)}[vout];" + ";".join(audio_filters)
     command += ["-filter_complex", filter_complex, "-map", "[vout]", "-map", audio_map]
-    command += [*_video_encoding(encoder), "-c:a", "aac", "-b:a", "192k", "-t", f"{duration:.6f}", "-pix_fmt", "yuv420p", "-progress", "pipe:1", "-nostats", str(output)]
+    enc_args = _loop_video_encoding(encoder, source_video_bps) if source_video_bps else _video_encoding(encoder)
+    command += [*enc_args, "-c:a", "aac", "-b:a", "192k", "-t", f"{duration:.6f}", "-pix_fmt", "yuv420p", "-progress", "pipe:1", "-nostats", str(output)]
     return RenderJob(command, output, duration, "Loop Video + Music")
 
 

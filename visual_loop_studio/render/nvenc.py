@@ -45,7 +45,7 @@ def nvenc_usable(ffmpeg: str = "ffmpeg") -> bool:
 def resolve_encoder(choice: str, ffmpeg: str = "ffmpeg") -> str:
     choice_str = str(choice or "").strip()
     s = choice_str.lower()
-    if "copy" in s:
+    if (not s.startswith("auto")) and ("copy" in s):
         return "copy"
 
     mapping = {

@@ -27,6 +27,7 @@ class LoopProject:
     fps: str = "Keep source"
     duration_mode: str = "audio"
     custom_duration: float = 0.0
+    match_source_bitrate: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

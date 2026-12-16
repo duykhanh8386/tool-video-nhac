@@ -25,6 +25,8 @@ class MediaInfo:
     channels: int = 0
     bitrate: int = 0
     file_size: int = 0
+    video_bitrate: int = 0
+    audio_bitrate: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -71,6 +73,8 @@ def probe_media(path: str, ffprobe: str = "ffprobe") -> MediaInfo:
         width=_number(video.get("width"), int), height=_number(video.get("height"), int), fps=fps,
         sample_rate=_number(audio.get("sample_rate"), int), channels=_number(audio.get("channels"), int),
         bitrate=_number(fmt.get("bit_rate"), int), file_size=target.stat().st_size,
+        video_bitrate=_number(video.get("bit_rate"), int),
+        audio_bitrate=_number(audio.get("bit_rate"), int),
     )
 
 
