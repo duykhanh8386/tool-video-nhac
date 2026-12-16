@@ -171,8 +171,9 @@ class LoopEngineTests(unittest.TestCase):
             audio = root / "song.mp3"
             video.write_bytes(b"video")
             audio.write_bytes(b"audio")
+            resolved_video = str(video.resolve())
             info = MediaInfo(
-                str(video),
+                resolved_video,
                 12.0,
                 True,
                 False,
@@ -195,10 +196,10 @@ class LoopEngineTests(unittest.TestCase):
             )
             with patch("render.ffmpeg.probe_media", return_value=info), patch(
                 "render.ffmpeg.main_audio_duration", return_value=1800.0
-            ), patch("render.ffmpeg.prepare_seamless_video", return_value=str(video)) as mock_prep:
+            ), patch("render.ffmpeg.prepare_seamless_video", return_value=resolved_video) as mock_prep:
                 job_auto = build_loop_job(proj_auto, AppSettings())
             mock_prep.assert_called_once_with(
-                str(video),
+                resolved_video,
                 12.0,
                 "ffmpeg",
                 target_bitrate_bps=10_000_000,
