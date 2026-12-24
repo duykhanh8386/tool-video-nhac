@@ -7,7 +7,7 @@ from PySide6.QtCore import Qt, QPoint
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QGridLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox,
-    QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QPushButton, QRadioButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from models.loop_project import LoopProject
@@ -35,6 +35,63 @@ def scan_folder(folder_path: str, valid_extensions: set[str]) -> list[Path]:
         return files
     except Exception:
         return []
+
+
+def normalize_selected_files(paths: list[str] | tuple[str, ...], valid_extensions: set[str]) -> list[Path]:
+    normalized: list[Path] = []
+    seen: set[str] = set()
+    valid_exts = {ext.lower() for ext in valid_extensions}
+    for raw in paths:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        candidate = Path(text)
+        if not candidate.is_file() or candidate.suffix.lower() not in valid_exts:
+            continue
+        key = str(candidate.resolve()).casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        normalized.append(candidate)
+    return normalized
+
+
+def build_pair_entries(
+    videos: list[Path],
+    audios: list[Path],
+    backtracks: list[Path] | None = None,
+    *,
+    loop_mismatch: bool = True,
+    existing_names: set[str] | None = None,
+) -> list[tuple[Path, Path, Path | None, str]]:
+    if not videos or not audios:
+        return []
+    bt_list = list(backtracks or [])
+    total_pairs = max(len(videos), len(audios)) if loop_mismatch else min(len(videos), len(audios))
+    used_names = {str(n).casefold() for n in (existing_names or set())}
+    entries: list[tuple[Path, Path, Path | None, str]] = []
+    for i in range(total_pairs):
+        v_file = videos[i % len(videos)]
+        a_file = audios[i % len(audios)]
+        b_file = bt_list[i % len(bt_list)] if bt_list else None
+        out_name = f"{a_file.stem}.mp4"
+        suffix_idx = 2
+        while out_name.casefold() in used_names:
+            out_name = f"{a_file.stem}_{suffix_idx}.mp4"
+            suffix_idx += 1
+        used_names.add(out_name.casefold())
+        entries.append((v_file, a_file, b_file, out_name))
+    return entries
+
+
+def format_selected_files_summary(files: list[Path]) -> str:
+    if not files:
+        return ""
+    if len(files) == 1:
+        return files[0].name
+    preview = ", ".join(f.name for f in files[:3])
+    suffix = "..." if len(files) > 3 else ""
+    return f"{len(files)} file: {preview}{suffix}"
 
 
 def parse_duration_string(text: str) -> tuple[str, float]:
@@ -109,6 +166,10 @@ class BatchRenderPage(QWidget):
         self.workers: list[RenderWorker] = []
         self.active: dict[RenderWorker, int] = {}
         self.max_concurrent = 1
+        self._saved_folder_paths: dict[str, str] = {"video": "", "audio": "", "backtrack": ""}
+        self.selected_video_files: list[Path] = []
+        self.selected_audio_files: list[Path] = []
+        self.selected_backtrack_files: list[Path] = []
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
@@ -118,33 +179,68 @@ class BatchRenderPage(QWidget):
         title.setObjectName("pageTitle")
         root.addWidget(title)
 
-        # Card 1: Chọn folder nguồn & đầu ra
-        folder_group = QGroupBox("📁 Nguồn Video, Nhạc chính & Nhạc Backtrack theo Thư mục")
+        # Card 1: Chọn folder hoặc file lẻ nguồn & đầu ra
+        folder_group = QGroupBox("📁 Nguồn Video, Nhạc chính & Nhạc Backtrack (Thư mục hoặc Chọn từng File)")
         folder_grid = QGridLayout(folder_group)
         folder_grid.setVerticalSpacing(8)
         folder_grid.setHorizontalSpacing(10)
 
-        # Row 0: Folder Video
+        # Row 0: Chế độ chọn nguồn (Folder vs File lẻ)
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(16)
+        mode_lbl = QLabel("Chế độ chọn nguồn:")
+        mode_lbl.setStyleSheet("font-weight: 600; color: #1e293b;")
+        self.mode_folder_radio = QRadioButton("📁 Theo Thư mục (Folder)")
+        self.mode_files_radio = QRadioButton("📄 Chọn từng File lẻ (Render từng video)")
+        self.mode_folder_radio.setChecked(True)
+        self.mode_folder_radio.toggled.connect(self._on_source_mode_changed)
+        mode_row.addWidget(mode_lbl)
+        mode_row.addWidget(self.mode_folder_radio)
+        mode_row.addWidget(self.mode_files_radio)
+        mode_row.addStretch()
+
+        # Row 1: Video
+        self.video_source_label = QLabel("Folder Video:")
         self.video_folder = QLineEdit()
         self.video_folder.setMinimumHeight(36)
         self.video_folder.setPlaceholderText("Chọn thư mục chứa các file video (.mp4, .mov, .mkv, .webm...)...")
+        video_btn_box = QHBoxLayout()
+        video_btn_box.setSpacing(6)
         self.choose_video_btn = QPushButton("🎬 Chọn folder Video")
         self.choose_video_btn.setMinimumHeight(36)
         self.choose_video_btn.clicked.connect(self._choose_video_folder)
+        self.clear_video_btn = QPushButton("✕ Xóa")
+        self.clear_video_btn.setMinimumHeight(36)
+        self.clear_video_btn.setToolTip("Xóa lựa chọn video")
+        self.clear_video_btn.clicked.connect(self._clear_video_source)
+        self.clear_video_btn.setVisible(False)
+        video_btn_box.addWidget(self.choose_video_btn)
+        video_btn_box.addWidget(self.clear_video_btn)
         self.video_count = QLabel("0 video")
         self.video_count.setStyleSheet("color: #2563eb; font-weight: 600;")
 
-        # Row 1: Folder Nhạc chính
+        # Row 2: Nhạc chính
+        self.audio_source_label = QLabel("Folder Nhạc chính:")
         self.audio_folder = QLineEdit()
         self.audio_folder.setMinimumHeight(36)
         self.audio_folder.setPlaceholderText("Chọn thư mục chứa các file nhạc chính (.mp3, .wav, .aac, .m4a...)...")
+        audio_btn_box = QHBoxLayout()
+        audio_btn_box.setSpacing(6)
         self.choose_audio_btn = QPushButton("🎵 Chọn folder Nhạc")
         self.choose_audio_btn.setMinimumHeight(36)
         self.choose_audio_btn.clicked.connect(self._choose_audio_folder)
+        self.clear_audio_btn = QPushButton("✕ Xóa")
+        self.clear_audio_btn.setMinimumHeight(36)
+        self.clear_audio_btn.setToolTip("Xóa lựa chọn nhạc chính")
+        self.clear_audio_btn.clicked.connect(self._clear_audio_source)
+        self.clear_audio_btn.setVisible(False)
+        audio_btn_box.addWidget(self.choose_audio_btn)
+        audio_btn_box.addWidget(self.clear_audio_btn)
         self.audio_count = QLabel("0 bài nhạc")
         self.audio_count.setStyleSheet("color: #2563eb; font-weight: 600;")
 
-        # Row 2: Folder Backtrack (Tùy chọn)
+        # Row 3: Backtrack (Tùy chọn)
+        self.backtrack_source_label = QLabel("Folder Backtrack:")
         self.backtrack_folder = QLineEdit()
         self.backtrack_folder.setMinimumHeight(36)
         self.backtrack_folder.setPlaceholderText("Chọn thư mục chứa nhạc nền backtrack / beat phụ (Tùy chọn, để trống nếu không dùng)...")
@@ -162,7 +258,7 @@ class BatchRenderPage(QWidget):
         self.backtrack_count = QLabel("0 bài backtrack")
         self.backtrack_count.setStyleSheet("color: #7c3aed; font-weight: 600;")
 
-        # Row 3: Thư mục lưu
+        # Row 4: Thư mục lưu
         self.output_folder = QLineEdit(self.settings.last_output_folder)
         self.output_folder.setMinimumHeight(36)
         self.output_folder.setPlaceholderText("Chọn thư mục lưu video kết quả...")
@@ -170,24 +266,26 @@ class BatchRenderPage(QWidget):
         self.choose_output_btn.setMinimumHeight(36)
         self.choose_output_btn.clicked.connect(self._choose_output_folder)
 
-        folder_grid.addWidget(QLabel("Folder Video:"), 0, 0)
-        folder_grid.addWidget(self.video_folder, 0, 1)
-        folder_grid.addWidget(self.choose_video_btn, 0, 2)
-        folder_grid.addWidget(self.video_count, 0, 3)
+        folder_grid.addLayout(mode_row, 0, 0, 1, 4)
 
-        folder_grid.addWidget(QLabel("Folder Nhạc chính:"), 1, 0)
-        folder_grid.addWidget(self.audio_folder, 1, 1)
-        folder_grid.addWidget(self.choose_audio_btn, 1, 2)
-        folder_grid.addWidget(self.audio_count, 1, 3)
+        folder_grid.addWidget(self.video_source_label, 1, 0)
+        folder_grid.addWidget(self.video_folder, 1, 1)
+        folder_grid.addLayout(video_btn_box, 1, 2)
+        folder_grid.addWidget(self.video_count, 1, 3)
 
-        folder_grid.addWidget(QLabel("Folder Backtrack:"), 2, 0)
-        folder_grid.addWidget(self.backtrack_folder, 2, 1)
-        folder_grid.addLayout(backtrack_btn_box, 2, 2)
-        folder_grid.addWidget(self.backtrack_count, 2, 3)
+        folder_grid.addWidget(self.audio_source_label, 2, 0)
+        folder_grid.addWidget(self.audio_folder, 2, 1)
+        folder_grid.addLayout(audio_btn_box, 2, 2)
+        folder_grid.addWidget(self.audio_count, 2, 3)
 
-        folder_grid.addWidget(QLabel("Thư mục lưu:"), 3, 0)
-        folder_grid.addWidget(self.output_folder, 3, 1)
-        folder_grid.addWidget(self.choose_output_btn, 3, 2)
+        folder_grid.addWidget(self.backtrack_source_label, 3, 0)
+        folder_grid.addWidget(self.backtrack_folder, 3, 1)
+        folder_grid.addLayout(backtrack_btn_box, 3, 2)
+        folder_grid.addWidget(self.backtrack_count, 3, 3)
+
+        folder_grid.addWidget(QLabel("Thư mục lưu:"), 4, 0)
+        folder_grid.addWidget(self.output_folder, 4, 1)
+        folder_grid.addWidget(self.choose_output_btn, 4, 2)
 
         root.addWidget(folder_group)
 
@@ -324,11 +422,21 @@ class BatchRenderPage(QWidget):
         )
         self.auto_pair_btn.clicked.connect(self._auto_pair)
 
+        self.render_now_btn = QPushButton("🚀 Thêm & Render ngay")
+        self.render_now_btn.setMinimumHeight(38)
+        self.render_now_btn.setStyleSheet(
+            "QPushButton { background: #ea580c; color: #ffffff; font-weight: bold; font-size: 13px; border-radius: 6px; padding: 0 16px; } "
+            "QPushButton:hover { background: #c2410c; }"
+        )
+        self.render_now_btn.setToolTip("Thêm các file/folder đã chọn vào hàng đợi và bắt đầu render ngay (giữ nguyên bitrate gốc video đầu vào).")
+        self.render_now_btn.clicked.connect(lambda: self._auto_pair(auto_start=True))
+
         self.add_manual_btn = QPushButton("➕ Thêm 1 cặp video/nhạc lẻ")
         self.add_manual_btn.setMinimumHeight(38)
         self.add_manual_btn.clicked.connect(self.add_job)
 
         action_row.addWidget(self.auto_pair_btn)
+        action_row.addWidget(self.render_now_btn)
         action_row.addWidget(self.add_manual_btn)
 
         hint_label = QLabel("💡 Mẹo: Click đúp vào ô 'Nhạc chính' hoặc 'Nhạc backtrack' (hoặc click chuột phải vào hàng) để chọn riêng bài nhạc cho video đó.")
@@ -434,7 +542,81 @@ class BatchRenderPage(QWidget):
     def running(self) -> bool:
         return any(worker.running for worker in self.workers)
 
+    def _is_file_mode(self) -> bool:
+        return self.mode_files_radio.isChecked()
+
+    def _on_source_mode_changed(self) -> None:
+        is_files = self._is_file_mode()
+        self.clear_video_btn.setVisible(is_files)
+        self.clear_audio_btn.setVisible(is_files)
+
+        if is_files:
+            # Save current folder paths before showing selected file summaries
+            self._saved_folder_paths["video"] = self.video_folder.text()
+            self._saved_folder_paths["audio"] = self.audio_folder.text()
+            self._saved_folder_paths["backtrack"] = self.backtrack_folder.text()
+
+            self.video_source_label.setText("File Video:")
+            self.audio_source_label.setText("File Nhạc chính:")
+            self.backtrack_source_label.setText("File Backtrack:")
+
+            self.choose_video_btn.setText("🎬 Chọn file Video")
+            self.choose_audio_btn.setText("🎵 Chọn file Nhạc")
+            self.choose_backtrack_btn.setText("🎶 Chọn file Backtrack")
+
+            self.video_folder.setReadOnly(True)
+            self.audio_folder.setReadOnly(True)
+            self.backtrack_folder.setReadOnly(True)
+
+            self.video_folder.setPlaceholderText("Chọn 1 hoặc nhiều file video lẻ (.mp4, .mov, .mkv, .webm...)...")
+            self.audio_folder.setPlaceholderText("Chọn 1 hoặc nhiều file nhạc chính lẻ (.mp3, .wav, .aac, .m4a...)...")
+            self.backtrack_folder.setPlaceholderText("Chọn 1 hoặc nhiều file backtrack lẻ (Tùy chọn, để trống nếu không dùng)...")
+
+            self.video_folder.setText(format_selected_files_summary(self.selected_video_files))
+            self.audio_folder.setText(format_selected_files_summary(self.selected_audio_files))
+            self.backtrack_folder.setText(format_selected_files_summary(self.selected_backtrack_files))
+
+            self.video_count.setText(f"{len(self.selected_video_files)} video")
+            self.audio_count.setText(f"{len(self.selected_audio_files)} bài nhạc")
+            self.backtrack_count.setText(f"{len(self.selected_backtrack_files)} bài backtrack")
+            self.auto_pair_btn.setText("➕ Thêm file đã chọn vào hàng đợi")
+        else:
+            self.video_source_label.setText("Folder Video:")
+            self.audio_source_label.setText("Folder Nhạc chính:")
+            self.backtrack_source_label.setText("Folder Backtrack:")
+
+            self.choose_video_btn.setText("🎬 Chọn folder Video")
+            self.choose_audio_btn.setText("🎵 Chọn folder Nhạc")
+            self.choose_backtrack_btn.setText("🎶 Chọn folder Backtrack")
+
+            self.video_folder.setReadOnly(False)
+            self.audio_folder.setReadOnly(False)
+            self.backtrack_folder.setReadOnly(False)
+
+            self.video_folder.setPlaceholderText("Chọn thư mục chứa các file video (.mp4, .mov, .mkv, .webm...)...")
+            self.audio_folder.setPlaceholderText("Chọn thư mục chứa các file nhạc chính (.mp3, .wav, .aac, .m4a...)...")
+            self.backtrack_folder.setPlaceholderText("Chọn thư mục chứa nhạc nền backtrack / beat phụ (Tùy chọn, để trống nếu không dùng)...")
+
+            self.video_folder.setText(self._saved_folder_paths.get("video", ""))
+            self.audio_folder.setText(self._saved_folder_paths.get("audio", ""))
+            self.backtrack_folder.setText(self._saved_folder_paths.get("backtrack", ""))
+
+            self.video_count.setText(f"{len(scan_folder(self.video_folder.text(), VIDEO_EXTS))} video")
+            self.audio_count.setText(f"{len(scan_folder(self.audio_folder.text(), AUDIO_EXTS))} bài nhạc")
+            self.backtrack_count.setText(f"{len(scan_folder(self.backtrack_folder.text(), AUDIO_EXTS))} bài backtrack")
+            self.auto_pair_btn.setText("⚡ Tự động quét & Ghép cặp từ trên xuống")
+
     def _choose_video_folder(self) -> None:
+        if self._is_file_mode():
+            start_dir = str(self.selected_video_files[0].parent) if self.selected_video_files else self._saved_folder_paths.get("video", "")
+            files, _ = QFileDialog.getOpenFileNames(self, "Chọn 1 hoặc nhiều file Video", start_dir, VIDEO_FILTER)
+            if files:
+                self.selected_video_files = normalize_selected_files(files, VIDEO_EXTS)
+                self.video_folder.setText(format_selected_files_summary(self.selected_video_files))
+                self.video_count.setText(f"{len(self.selected_video_files)} video")
+                if not self.output_folder.text().strip() and self.selected_video_files:
+                    self.output_folder.setText(str(self.selected_video_files[0].parent / "output_render"))
+            return
         folder = QFileDialog.getExistingDirectory(self, "Chọn thư mục Video", self.video_folder.text() or "")
         if folder:
             self.video_folder.setText(folder)
@@ -442,6 +624,18 @@ class BatchRenderPage(QWidget):
             self.video_count.setText(f"{len(files)} video")
 
     def _choose_audio_folder(self) -> None:
+        if self._is_file_mode():
+            start_dir = (
+                str(self.selected_audio_files[0].parent)
+                if self.selected_audio_files
+                else (str(self.selected_video_files[0].parent) if self.selected_video_files else self._saved_folder_paths.get("audio", ""))
+            )
+            files, _ = QFileDialog.getOpenFileNames(self, "Chọn 1 hoặc nhiều file Nhạc chính", start_dir, AUDIO_FILTER)
+            if files:
+                self.selected_audio_files = normalize_selected_files(files, AUDIO_EXTS)
+                self.audio_folder.setText(format_selected_files_summary(self.selected_audio_files))
+                self.audio_count.setText(f"{len(self.selected_audio_files)} bài nhạc")
+            return
         folder = QFileDialog.getExistingDirectory(self, "Chọn thư mục Nhạc chính", self.audio_folder.text() or "")
         if folder:
             self.audio_folder.setText(folder)
@@ -449,13 +643,39 @@ class BatchRenderPage(QWidget):
             self.audio_count.setText(f"{len(files)} bài nhạc")
 
     def _choose_backtrack_folder(self) -> None:
+        if self._is_file_mode():
+            start_dir = (
+                str(self.selected_backtrack_files[0].parent)
+                if self.selected_backtrack_files
+                else (str(self.selected_audio_files[0].parent) if self.selected_audio_files else self._saved_folder_paths.get("backtrack", ""))
+            )
+            files, _ = QFileDialog.getOpenFileNames(self, "Chọn 1 hoặc nhiều file Nhạc Backtrack", start_dir, AUDIO_FILTER)
+            if files:
+                self.selected_backtrack_files = normalize_selected_files(files, AUDIO_EXTS)
+                self.backtrack_folder.setText(format_selected_files_summary(self.selected_backtrack_files))
+                self.backtrack_count.setText(f"{len(self.selected_backtrack_files)} bài backtrack")
+            return
         folder = QFileDialog.getExistingDirectory(self, "Chọn thư mục Nhạc Backtrack", self.backtrack_folder.text() or "")
         if folder:
             self.backtrack_folder.setText(folder)
             files = scan_folder(folder, AUDIO_EXTS)
             self.backtrack_count.setText(f"{len(files)} bài backtrack")
 
+    def _clear_video_source(self) -> None:
+        if self._is_file_mode():
+            self.selected_video_files.clear()
+        self.video_folder.clear()
+        self.video_count.setText("0 video")
+
+    def _clear_audio_source(self) -> None:
+        if self._is_file_mode():
+            self.selected_audio_files.clear()
+        self.audio_folder.clear()
+        self.audio_count.setText("0 bài nhạc")
+
     def _clear_backtrack_folder(self) -> None:
+        if self._is_file_mode():
+            self.selected_backtrack_files.clear()
         self.backtrack_folder.clear()
         self.backtrack_count.setText("0 bài backtrack")
 
@@ -494,59 +714,68 @@ class BatchRenderPage(QWidget):
             return "Theo nhạc"
         return format_seconds_to_hhmmss(seconds)
 
-    def _auto_pair(self) -> None:
-        video_dir = self.video_folder.text().strip()
-        audio_dir = self.audio_folder.text().strip()
-        backtrack_dir = self.backtrack_folder.text().strip()
+    def _auto_pair(self, auto_start: bool = False) -> None:
         out_dir = self.output_folder.text().strip() or self.settings.last_output_folder
 
-        if not video_dir or not Path(video_dir).is_dir():
-            QMessageBox.warning(self, "Thiếu thư mục video", "Hãy chọn thư mục chứa các file video hợp lệ.")
-            return
-        if not audio_dir or not Path(audio_dir).is_dir():
-            QMessageBox.warning(self, "Thiếu thư mục nhạc", "Hãy chọn thư mục chứa các file nhạc hợp lệ.")
-            return
-        if not out_dir:
-            out_dir = str(Path(video_dir) / "output_render")
-            self.output_folder.setText(out_dir)
+        if self._is_file_mode():
+            videos = list(self.selected_video_files)
+            audios = list(self.selected_audio_files)
+            backtracks = list(self.selected_backtrack_files)
+            if not videos:
+                QMessageBox.warning(self, "Thiếu file video", "Hãy bấm '🎬 Chọn file Video' để chọn ít nhất 1 file video.")
+                return
+            if not audios:
+                QMessageBox.warning(self, "Thiếu file nhạc", "Hãy bấm '🎵 Chọn file Nhạc' để chọn ít nhất 1 bài nhạc chính.")
+                return
+            if not out_dir:
+                out_dir = str(videos[0].parent / "output_render")
+                self.output_folder.setText(out_dir)
+        else:
+            video_dir = self.video_folder.text().strip()
+            audio_dir = self.audio_folder.text().strip()
+            backtrack_dir = self.backtrack_folder.text().strip()
 
-        videos = scan_folder(video_dir, VIDEO_EXTS)
-        audios = scan_folder(audio_dir, AUDIO_EXTS)
-        backtracks = scan_folder(backtrack_dir, AUDIO_EXTS) if backtrack_dir and Path(backtrack_dir).is_dir() else []
+            if not video_dir or not Path(video_dir).is_dir():
+                QMessageBox.warning(self, "Thiếu thư mục video", "Hãy chọn thư mục chứa các file video hợp lệ.")
+                return
+            if not audio_dir or not Path(audio_dir).is_dir():
+                QMessageBox.warning(self, "Thiếu thư mục nhạc", "Hãy chọn thư mục chứa các file nhạc hợp lệ.")
+                return
+            if not out_dir:
+                out_dir = str(Path(video_dir) / "output_render")
+                self.output_folder.setText(out_dir)
+
+            videos = scan_folder(video_dir, VIDEO_EXTS)
+            audios = scan_folder(audio_dir, AUDIO_EXTS)
+            backtracks = scan_folder(backtrack_dir, AUDIO_EXTS) if backtrack_dir and Path(backtrack_dir).is_dir() else []
+
+            if not videos:
+                QMessageBox.warning(self, "Không tìm thấy video", f"Không tìm thấy file video nào trong thư mục:\n{video_dir}")
+                return
+            if not audios:
+                QMessageBox.warning(self, "Không tìm thấy nhạc", f"Không tìm thấy file nhạc nào trong thư mục:\n{audio_dir}")
+                return
 
         self.video_count.setText(f"{len(videos)} video")
         self.audio_count.setText(f"{len(audios)} bài nhạc")
         if backtracks:
             self.backtrack_count.setText(f"{len(backtracks)} bài backtrack")
 
-        if not videos:
-            QMessageBox.warning(self, "Không tìm thấy video", f"Không tìm thấy file video nào trong thư mục:\n{video_dir}")
-            return
-        if not audios:
-            QMessageBox.warning(self, "Không tìm thấy nhạc", f"Không tìm thấy file nhạc nào trong thư mục:\n{audio_dir}")
-            return
-
         loop_mismatch = self.loop_mismatch.isChecked()
-        total_pairs = max(len(videos), len(audios)) if loop_mismatch else min(len(videos), len(audios))
+        existing_names = {self._text(r, 5) for r in range(self.table.rowCount()) if self._text(r, 5)}
+        pairs = build_pair_entries(
+            videos,
+            audios,
+            backtracks,
+            loop_mismatch=loop_mismatch,
+            existing_names=existing_names,
+        )
 
         dur_label = self._get_current_duration_label()
         enc_choice = self.encoder_combo.currentText()
 
-        added = 0
-        seen_names: dict[str, int] = {}
-        for i in range(total_pairs):
-            v_file = videos[i % len(videos)]
-            a_file = audios[i % len(audios)]
-            b_file = backtracks[i % len(backtracks)] if backtracks else None
-
-            base_name = f"{a_file.stem}.mp4"
-            if base_name in seen_names:
-                seen_names[base_name] += 1
-                out_name = f"{a_file.stem}_{seen_names[base_name]}.mp4"
-            else:
-                seen_names[base_name] = 1
-                out_name = base_name
-
+        added_rows: list[int] = []
+        for v_file, a_file, b_file, out_name in pairs:
             row = self.table.rowCount()
             self.table.insertRow(row)
 
@@ -564,11 +793,15 @@ class BatchRenderPage(QWidget):
             self._set_item(row, 8, "Pending")
             self._set_item(row, 9, "0%")
             self._set_item(row, 10, "—")
-            added += 1
+            added_rows.append(row)
 
         self._update_summary()
+        if auto_start:
+            self._start_rows(added_rows)
+            return
+
         msg_text = (
-            f"Đã bắt cặp thành công {added} tác vụ vào hàng đợi!\n"
+            f"Đã bắt cặp thành công {len(added_rows)} tác vụ vào hàng đợi!\n"
             f"• Video: {len(videos)} file\n"
             f"• Nhạc chính: {len(audios)} file\n"
         )
@@ -688,6 +921,8 @@ class BatchRenderPage(QWidget):
         row = item.row()
         menu = QMenu(self)
 
+        act_render_row = menu.addAction("▶ Render riêng dòng này")
+        menu.addSeparator()
         act_change_main = menu.addAction("🎵 Chọn / Đổi nhạc chính cho video này...")
         act_change_bg = menu.addAction("🎶 Chọn / Đổi nhạc backtrack cho video này...")
         act_clear_bg = menu.addAction("❌ Xóa nhạc backtrack (dòng này)")
@@ -697,7 +932,9 @@ class BatchRenderPage(QWidget):
         act_delete_row = menu.addAction("🗑️ Xóa dòng này khỏi hàng đợi")
 
         chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
-        if chosen == act_change_main:
+        if chosen == act_render_row:
+            self._start_rows([row])
+        elif chosen == act_change_main:
             self._pick_main_audio_for_row(row)
         elif chosen == act_change_bg:
             self._pick_backtrack_for_row(row)
@@ -743,6 +980,26 @@ class BatchRenderPage(QWidget):
         for worker in tuple(self.active):
             worker.cancel()
         self._update_summary()
+
+    def _start_rows(self, rows: list[int]) -> None:
+        active_rows = set(self.active.values())
+        queued_rows = set(self.queue)
+        added = 0
+        for row in rows:
+            if row < 0 or row >= self.table.rowCount():
+                continue
+            if self._text(row, 8) not in {"Pending", "Failed", "Canceled"}:
+                continue
+            if row in active_rows or row in queued_rows:
+                continue
+            self.queue.append(row)
+            queued_rows.add(row)
+            added += 1
+        if added == 0 and not self.running:
+            QMessageBox.information(self, "Hàng đợi", "Không có tác vụ nào đang chờ xử lý.")
+            return
+        self.max_concurrent = int(self.concurrency.currentText())
+        self._pump()
 
     def start_queue(self) -> None:
         if self.running:
