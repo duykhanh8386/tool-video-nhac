@@ -79,6 +79,10 @@ class AppSettings:
     playlist_muse_cookie: str = ""
     playlist_auto_youtube_thumb: bool = True
     playlist_master_prompt: str = ""
+    playlist_flow_model: str = "Veo 3.1 - Lite [Lower Priority]"
+    playlist_flow_account_id: str = ""
+    playlist_flow_resolution: str = "1080p"
+    playlist_flow_headless: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

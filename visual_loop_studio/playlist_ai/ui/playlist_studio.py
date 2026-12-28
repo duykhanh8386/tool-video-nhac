@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import os
 import subprocess
+import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QApplication,
@@ -34,6 +35,15 @@ from PySide6.QtWidgets import (
 )
 
 from ai.comfyui import WAN_VARIANT_DMD, WAN_VARIANT_QUALITY
+from auth.veo_flow_auth import (
+    VEO_FLOW_MODELS,
+    VEO_FLOW_START_URL,
+    VeoFlowAccount,
+    VeoFlowAccountStore,
+    check_single_veo_flow_account,
+    launch_manual_login_browser,
+    profile_has_saved_session,
+)
 from models.settings_model import AppSettings
 from playlist_ai.core.file_namer import ConflictResolution
 from playlist_ai.core.job_queue import JobQueueManager, JobState, PlaylistBatchRunner
@@ -42,29 +52,122 @@ from playlist_ai.core.track_scanner import TrackInfo, scan_mp3_folder
 from playlist_ai.core.youtube_thumb import DEFAULT_MASTER_VISUALIZER_PROMPT
 from playlist_ai.providers.base import CookieExpiredError, IProvider, ProviderError
 from playlist_ai.providers.muse_provider import MuseProvider
+from playlist_ai.providers.veo_flow_provider import VeoFlowProvider
 from playlist_ai.providers.wan_provider import WanProvider
 from utils.paths import USER_DATA_ROOT
 
 
-class PasteCookieDialog(QDialog):
-    """Hộp thoại dán cookie Muse AI khi cần nhập hoặc khi cookie hết hạn giữa chừng."""
+class _PlaylistFlowLoginThread(QThread):
+    """Mở Chrome thủ công để đăng nhập Google Flow và báo khi người dùng đóng cửa sổ."""
 
-    def __init__(self, current_cookie: str = "", parent=None, is_expired: bool = False):
+    login_finished = Signal(str, bool, str)  # account_id, has_session, message
+
+    def __init__(self, account: VeoFlowAccount, start_url: str = VEO_FLOW_START_URL, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("🔑 Cập nhật Cookie Muse AI" if not is_expired else "⚠ Cookie Muse Đã Hết Hạn — Nhập Cookie Mới")
+        self.account = account
+        self.start_url = start_url or VEO_FLOW_START_URL
+        self._proc = None
+        self._stopped = False
+
+    def stop(self) -> None:
+        self._stopped = True
+        if self._proc is not None and self._proc.poll() is None:
+            try:
+                self._proc.terminate()
+            except Exception:
+                pass
+
+    def run(self) -> None:
+        try:
+            self._proc = launch_manual_login_browser(self.account.profile_dir, self.start_url)
+            while not self._stopped and self._proc.poll() is None:
+                time.sleep(0.5)
+            has_sess = profile_has_saved_session(self.account.profile_dir)
+            if has_sess:
+                self.login_finished.emit(
+                    self.account.account_id,
+                    True,
+                    "Đã lưu phiên Chrome Google Flow (bấm 'Kiểm tra Flow' để xác nhận).",
+                )
+            else:
+                self.login_finished.emit(
+                    self.account.account_id,
+                    False,
+                    "Chưa thấy phiên đăng nhập được lưu trong Chrome Profile.",
+                )
+        except Exception as exc:
+            self.login_finished.emit(self.account.account_id, False, f"Lỗi mở Chrome: {exc}")
+
+
+class _PlaylistFlowCheckThread(QThread):
+    """Kiểm tra kết nối tài khoản Google Flow ở luồng nền để không làm đơ UI."""
+
+    check_finished = Signal(str, bool, str, str)  # account_id, ok, email, message
+
+    def __init__(
+        self,
+        account: VeoFlowAccount,
+        *,
+        headless: bool = False,
+        start_url: str = VEO_FLOW_START_URL,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.account = account
+        self.headless = bool(headless)
+        self.start_url = start_url or VEO_FLOW_START_URL
+
+    def run(self) -> None:
+        try:
+            ok, detected_email, msg = check_single_veo_flow_account(
+                self.account,
+                headless=self.headless,
+                start_url=self.start_url,
+            )
+            self.check_finished.emit(self.account.account_id, ok, detected_email or "", msg)
+        except Exception as exc:
+            self.check_finished.emit(self.account.account_id, False, "", f"Lỗi kiểm tra: {exc}")
+
+
+class PasteCookieDialog(QDialog):
+    """Hộp thoại dán cookie AI (Muse AI / Google Flow) khi cần nhập hoặc khi hết hạn giữa chừng."""
+
+    def __init__(
+        self,
+        current_cookie: str = "",
+        parent=None,
+        is_expired: bool = False,
+        provider_name: str = "Muse AI",
+    ):
+        super().__init__(parent)
+        self.provider_name = provider_name or "Muse AI"
+        self.open_chrome_requested = False
+        is_flow = "flow" in self.provider_name.lower()
+
+        if is_expired:
+            title = f"⚠ Cookie {self.provider_name} Đã Hết Hạn — Nhập Cookie Mới"
+        else:
+            title = f"🔑 Cập nhật Cookie {self.provider_name}"
+        self.setWindowTitle(title)
         self.resize(550, 360)
         self.new_cookie = ""
 
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
 
-        info_text = (
-            "<b>Cookie của Muse AI đã hết hạn hoặc không hợp lệ.</b><br>"
-            "Vui lòng đăng nhập lại trên trình duyệt, copy cookie (JSON hoặc string) và dán vào bên dưới.<br>"
-            "<i>Tiến trình tạo video sẽ tiếp tục ngay tại bài đang xử lý mà không bị mất dữ liệu!</i>"
-            if is_expired
-            else "Dán cookie Muse AI (hỗ trợ định dạng JSON hoặc Header string):"
-        )
+        if is_expired:
+            info_text = (
+                f"<b>Cookie hoặc phiên đăng nhập {self.provider_name} đã hết hạn hoặc không hợp lệ.</b><br>"
+                "Vui lòng đăng nhập lại trên trình duyệt, copy cookie (JSON hoặc string) và dán vào bên dưới.<br>"
+                "<i>Tiến trình tạo video sẽ tiếp tục ngay tại bài đang xử lý mà không bị mất dữ liệu!</i>"
+            )
+        elif is_flow:
+            info_text = (
+                "Dán cookie Google Flow (bao gồm .google.com và flow.google.com, hỗ trợ JSON / Netscape / Header):"
+            )
+        else:
+            info_text = f"Dán cookie {self.provider_name} (hỗ trợ định dạng JSON hoặc Header string):"
+
         info_lbl = QLabel(info_text)
         info_lbl.setWordWrap(True)
         if is_expired:
@@ -77,16 +180,25 @@ class PasteCookieDialog(QDialog):
         layout.addWidget(self.cookie_text, 1)
 
         btn_row = QHBoxLayout()
+        if is_flow:
+            btn_chrome = QPushButton("🌐 Mở Chrome đăng nhập")
+            btn_chrome.clicked.connect(self._on_open_chrome)
+            btn_row.addWidget(btn_chrome)
+        btn_row.addStretch()
+
         btn_cancel = QPushButton("Hủy bỏ")
         btn_cancel.clicked.connect(self.reject)
         btn_save = QPushButton("💾 Cập nhật & Tiếp tục" if is_expired else "💾 Lưu Cookie")
         btn_save.setStyleSheet("background: #2563eb; color: white; font-weight: bold; padding: 6px 16px;")
         btn_save.clicked.connect(self._on_save)
 
-        btn_row.addStretch()
         btn_row.addWidget(btn_cancel)
         btn_row.addWidget(btn_save)
         layout.addLayout(btn_row)
+
+    def _on_open_chrome(self):
+        self.open_chrome_requested = True
+        self.reject()
 
     def _on_save(self):
         val = self.cookie_text.toPlainText().strip()
@@ -103,20 +215,30 @@ class PlaylistStudioPage(QWidget):
     - Quét bài hát từ thư mục MP3, trích xuất ID3 title.
     - Nhập prompt từng dòng, tự động map theo thứ tự bài hát.
     - Chèn Title vào Prompt theo template tùy biến.
-    - Chọn AI: Wan 2.2 Local (ComfyUI) hoặc Muse AI (Cookie), cho phép đổi giữa chừng.
-    - Xử lý Cookie Muse hết hạn không mất tiến độ.
+    - Chọn AI: Wan 2.2 Local (ComfyUI), Muse AI (Cookie), hoặc Google Flow (Veo 3), cho phép đổi giữa chừng.
+    - Xử lý Cookie Muse / Google Flow hết hạn không mất tiến độ.
     - Quản lý hàng đợi, retry riêng từng bài, resume và thanh tiến độ.
     """
 
     settings_changed = Signal()
 
-    def __init__(self, settings: AppSettings, parent=None):
+    def __init__(
+        self,
+        settings: AppSettings,
+        parent=None,
+        flow_account_store: Optional[VeoFlowAccountStore] = None,
+    ):
         super().__init__(parent)
         self.settings = settings
         self.queue_manager = JobQueueManager()
         self.runner: Optional[PlaylistBatchRunner] = None
         self.tracks: List[TrackInfo] = []
         self.mapped_items: List[MappedItem] = []
+
+        self.flow_account_store = flow_account_store or VeoFlowAccountStore()
+        self._flow_login_thread: Optional[_PlaylistFlowLoginThread] = None
+        self._flow_check_thread: Optional[_PlaylistFlowCheckThread] = None
+        self._refreshing_flow_accounts = False
 
         # Các provider được khởi tạo
         self.wan_provider = WanProvider(
@@ -126,6 +248,16 @@ class PlaylistStudioPage(QWidget):
         )
         self.muse_provider = MuseProvider(
             cookie_raw=getattr(self.settings, "playlist_muse_cookie", "") or "",
+        )
+        self.flow_provider = VeoFlowProvider(
+            model=getattr(self.settings, "playlist_flow_model", VEO_FLOW_MODELS[0]) or VEO_FLOW_MODELS[0],
+            account_id=getattr(self.settings, "playlist_flow_account_id", "") or "",
+            resolution=getattr(self.settings, "playlist_flow_resolution", "1080p") or "1080p",
+            headless=bool(getattr(self.settings, "playlist_flow_headless", False)),
+            start_url=getattr(self.settings, "veo_flow_start_url", VEO_FLOW_START_URL) or VEO_FLOW_START_URL,
+            ffmpeg_path=self.settings.ffmpeg_path or "ffmpeg",
+            ffprobe_path=self.settings.ffprobe_path or "ffprobe",
+            store=self.flow_account_store,
         )
 
         self._build_ui()
@@ -139,11 +271,22 @@ class PlaylistStudioPage(QWidget):
         if self.runner and self.runner.isRunning():
             self.runner.stop()
             self.runner.wait(3000)
-        if hasattr(self.muse_provider, "close"):
-            try:
-                self.muse_provider.close()
-            except Exception:
-                pass
+        if self._flow_check_thread and self._flow_check_thread.isRunning():
+            self._flow_check_thread.wait(2000)
+        if self._flow_login_thread and self._flow_login_thread.isRunning():
+            self._flow_login_thread.stop()
+            self._flow_login_thread.wait(2000)
+        for prov in (self.muse_provider, self.flow_provider):
+            if hasattr(prov, "close"):
+                try:
+                    prov.close()
+                except Exception:
+                    pass
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if hasattr(self, "flow_account_combo"):
+            self._refresh_flow_accounts_combo()
 
     # =========================================================================
     # XÂY DỰNG GIAO DIỆN
@@ -157,7 +300,7 @@ class PlaylistStudioPage(QWidget):
         header_row = QHBoxLayout()
         header_title = QLabel("🎵 Tạo Video Playlist AI (Ghép Prompt ↔ MP3 Title)")
         header_title.setStyleSheet("font-size: 18px; font-weight: bold; color: #0f172a;")
-        header_sub = QLabel("Quét ID3 Title bài hát, ghép tự động với danh sách Prompt, render video theo thứ tự bằng Wan Local hoặc Muse.")
+        header_sub = QLabel("Quét ID3 Title bài hát, ghép tự động với danh sách Prompt, render video theo thứ tự bằng Wan Local, Muse AI hoặc Google Flow.")
         header_sub.setStyleSheet("color: #64748b; font-size: 12px;")
         
         header_layout = QVBoxLayout()
@@ -278,7 +421,7 @@ class PlaylistStudioPage(QWidget):
             "💡 <b>Chế độ tự động thông minh:</b> Không cần nhập prompt thủ công. "
             "Tool sẽ tự động tìm kiếm từng bài hát trên YouTube theo tên bài trong thư mục MP3, "
             "tải thumbnail gốc đẹp nhất về lưu theo tên bài hát, và gửi kèm Master Prompt chuẩn Visualizer "
-            "lên AI (Muse AI / Wan 2.2) để tạo video chuyển động tương ứng."
+            "lên AI (Google Flow / Muse AI / Wan 2.2) để tạo video chuyển động tương ứng."
         )
         info_box.setWordWrap(True)
         info_box.setStyleSheet(
@@ -389,8 +532,10 @@ class PlaylistStudioPage(QWidget):
         self.provider_combo = QComboBox()
         self.provider_combo.addItem("Wan 2.2 Local (ComfyUI)", "wan")
         self.provider_combo.addItem("Muse AI (Cookie Web)", "muse")
+        self.provider_combo.addItem("Google Flow (Veo 3)", "flow")
         saved_provider = getattr(self.settings, "playlist_provider", "wan") or "wan"
-        self.provider_combo.setCurrentIndex(1 if saved_provider == "muse" else 0)
+        prov_idx = self.provider_combo.findData(saved_provider)
+        self.provider_combo.setCurrentIndex(prov_idx if prov_idx >= 0 else 0)
         self.provider_combo.currentIndexChanged.connect(self._on_provider_selection_changed)
         ai_sel_row.addWidget(self.provider_combo, 1)
 
@@ -448,6 +593,69 @@ class PlaylistStudioPage(QWidget):
         self.muse_status_lbl.setStyleSheet("color: #64748b; font-size: 11px;")
         muse_layout.addWidget(self.muse_status_lbl)
         ai_layout.addWidget(self.muse_panel)
+
+        # Khối chi tiết AI Google Flow (Veo 3)
+        self.flow_panel = QWidget()
+        flow_layout = QVBoxLayout(self.flow_panel)
+        flow_layout.setContentsMargins(0, 4, 0, 4)
+        flow_layout.setSpacing(6)
+
+        flow_model_row = QHBoxLayout()
+        flow_model_row.addWidget(QLabel("Model Flow:"))
+        self.flow_model_combo = QComboBox()
+        self.flow_model_combo.setEditable(True)
+        for model_name in VEO_FLOW_MODELS:
+            self.flow_model_combo.addItem(model_name)
+        saved_flow_model = getattr(self.settings, "playlist_flow_model", VEO_FLOW_MODELS[0]) or VEO_FLOW_MODELS[0]
+        if self.flow_model_combo.findText(saved_flow_model) < 0:
+            self.flow_model_combo.addItem(saved_flow_model)
+        self.flow_model_combo.setCurrentText(saved_flow_model)
+        self.flow_model_combo.currentTextChanged.connect(self._on_flow_model_changed)
+        flow_model_row.addWidget(self.flow_model_combo, 1)
+
+        flow_model_row.addWidget(QLabel("Tải:"))
+        self.flow_res_combo = QComboBox()
+        self.flow_res_combo.addItem("1080p", "1080p")
+        self.flow_res_combo.addItem("720p", "720p")
+        saved_flow_res = getattr(self.settings, "playlist_flow_resolution", "1080p") or "1080p"
+        res_idx = self.flow_res_combo.findData(saved_flow_res)
+        self.flow_res_combo.setCurrentIndex(res_idx if res_idx >= 0 else 0)
+        self.flow_res_combo.currentIndexChanged.connect(self._on_flow_resolution_changed)
+        flow_model_row.addWidget(self.flow_res_combo)
+
+        self.flow_headless_check = QCheckBox("🔒 Chạy ẩn")
+        self.flow_headless_check.setChecked(bool(getattr(self.settings, "playlist_flow_headless", False)))
+        self.flow_headless_check.toggled.connect(self._on_flow_headless_toggled)
+        flow_model_row.addWidget(self.flow_headless_check)
+        flow_layout.addLayout(flow_model_row)
+
+        flow_acc_row = QHBoxLayout()
+        flow_acc_row.addWidget(QLabel("Tài khoản:"))
+        self.flow_account_combo = QComboBox()
+        self.flow_account_combo.currentIndexChanged.connect(self._on_flow_account_changed)
+        flow_acc_row.addWidget(self.flow_account_combo, 1)
+
+        self.btn_flow_open_chrome = QPushButton("🌐 Mở Chrome ĐN")
+        self.btn_flow_open_chrome.setToolTip("Mở trình duyệt Chrome để đăng nhập Google Flow bằng Profile")
+        self.btn_flow_open_chrome.clicked.connect(self._open_flow_login_browser)
+        flow_acc_row.addWidget(self.btn_flow_open_chrome)
+
+        self.btn_flow_paste_cookie = QPushButton("📋 Dán Cookie")
+        self.btn_flow_paste_cookie.clicked.connect(lambda: self._open_flow_cookie_dialog(is_expired=False))
+        flow_acc_row.addWidget(self.btn_flow_paste_cookie)
+
+        self.btn_check_flow = QPushButton("🔌 Kiểm tra Flow")
+        self.btn_check_flow.clicked.connect(self._check_flow_connection)
+        flow_acc_row.addWidget(self.btn_check_flow)
+        flow_layout.addLayout(flow_acc_row)
+
+        self.flow_status_lbl = QLabel("Sẵn sàng kiểm tra tài khoản Google Flow.")
+        self.flow_status_lbl.setWordWrap(True)
+        self.flow_status_lbl.setStyleSheet("color: #64748b; font-size: 11px;")
+        flow_layout.addWidget(self.flow_status_lbl)
+        ai_layout.addWidget(self.flow_panel)
+
+        self._refresh_flow_accounts_combo()
 
         # Thông số video
         vid_cfg_row = QHBoxLayout()
@@ -775,6 +983,215 @@ class PlaylistStudioPage(QWidget):
         prov = self.provider_combo.currentData()
         self.wan_panel.setVisible(prov == "wan")
         self.muse_panel.setVisible(prov == "muse")
+        if hasattr(self, "flow_panel"):
+            self.flow_panel.setVisible(prov == "flow")
+
+    def _get_providers_map(self) -> Dict[str, IProvider]:
+        return {
+            "wan": self.wan_provider,
+            "muse": self.muse_provider,
+            "flow": self.flow_provider,
+        }
+
+    def _refresh_flow_accounts_combo(self) -> None:
+        if not hasattr(self, "flow_account_combo"):
+            return
+        self._refreshing_flow_accounts = True
+        try:
+            saved_id = getattr(self.settings, "playlist_flow_account_id", "") or ""
+            current_id = self.flow_account_combo.currentData()
+            target_id = saved_id if current_id is None else str(current_id or saved_id or "")
+            accounts = self.flow_account_store.all()
+
+            self.flow_account_combo.clear()
+            self.flow_account_combo.addItem("🔄 Tự động xoay vòng TK đã bật", "")
+            for acc in accounts:
+                self.flow_account_combo.addItem(acc.combo_label, acc.account_id)
+
+            idx = self.flow_account_combo.findData(target_id) if target_id else 0
+            if idx < 0:
+                idx = 0
+                if saved_id:
+                    setattr(self.settings, "playlist_flow_account_id", "")
+                    self.flow_provider.account_id = ""
+            self.flow_account_combo.setCurrentIndex(idx)
+            self._update_flow_status_label()
+        finally:
+            self._refreshing_flow_accounts = False
+
+    def _update_flow_status_label(self) -> None:
+        if not hasattr(self, "flow_status_lbl"):
+            return
+        ok, msg = self.flow_provider.check_health()
+        if ok:
+            self.flow_status_lbl.setText(f"✔ {msg}")
+            self.flow_status_lbl.setStyleSheet("color: #16a34a; font-size: 11px;")
+        else:
+            self.flow_status_lbl.setText(f"ℹ {msg}")
+            self.flow_status_lbl.setStyleSheet("color: #64748b; font-size: 11px;")
+
+    def _on_flow_model_changed(self, text: str) -> None:
+        model = str(text or "").strip() or VEO_FLOW_MODELS[0]
+        self.flow_provider.model = model
+        self.flow_provider._effective_model = model
+        self.flow_provider._applied_settings_key = None
+        setattr(self.settings, "playlist_flow_model", model)
+        self.settings_changed.emit()
+        self._update_flow_status_label()
+
+    def _on_flow_resolution_changed(self) -> None:
+        res = str(self.flow_res_combo.currentData() or "1080p")
+        self.flow_provider.resolution = res
+        setattr(self.settings, "playlist_flow_resolution", res)
+        self.settings_changed.emit()
+
+    def _on_flow_headless_toggled(self, checked: bool) -> None:
+        self.flow_provider.headless = bool(checked)
+        setattr(self.settings, "playlist_flow_headless", bool(checked))
+        self.settings_changed.emit()
+
+    def _on_flow_account_changed(self) -> None:
+        if self._refreshing_flow_accounts:
+            return
+        acc_id = str(self.flow_account_combo.currentData() or "")
+        self.flow_provider.account_id = acc_id
+        setattr(self.settings, "playlist_flow_account_id", acc_id)
+        self.settings_changed.emit()
+        self._update_flow_status_label()
+
+    def _open_flow_login_browser(self) -> None:
+        if self._flow_login_thread and self._flow_login_thread.isRunning():
+            QMessageBox.information(
+                self,
+                "Chrome đang mở",
+                "Cửa sổ Chrome đăng nhập Google Flow đang mở. Hãy đăng nhập xong rồi đóng cửa sổ Chrome đó.",
+            )
+            return
+
+        selected_id = str(self.flow_account_combo.currentData() or "")
+        account = self.flow_account_store.get(selected_id) if selected_id else None
+        if account is None:
+            account = self.flow_account_store.create_account()
+            setattr(self.settings, "playlist_flow_account_id", account.account_id)
+            self.flow_provider.account_id = account.account_id
+            self.settings_changed.emit()
+            self._refresh_flow_accounts_combo()
+
+        start_url = getattr(self.settings, "veo_flow_start_url", VEO_FLOW_START_URL) or VEO_FLOW_START_URL
+        self._flow_login_thread = _PlaylistFlowLoginThread(account, start_url=start_url, parent=self)
+        self._flow_login_thread.login_finished.connect(self._on_flow_login_finished)
+        self._flow_login_thread.start()
+        self._log(f"🌐 Đang mở Chrome đăng nhập Google Flow cho tài khoản '{account.name}'...")
+        self.flow_status_lbl.setText(f"🌐 Đang mở Chrome đăng nhập '{account.name}' (đóng cửa sổ sau khi đăng nhập)...")
+        self.flow_status_lbl.setStyleSheet("color: #0284c7; font-size: 11px;")
+
+    def _on_flow_login_finished(self, account_id: str, has_session: bool, message: str) -> None:
+        self._flow_login_thread = None
+        if has_session:
+            self.flow_account_store.mark_profile_logged_in(account_id, "Đã lưu phiên Chrome Profile")
+            self.flow_provider._exhausted_account_ids.discard(account_id)
+        else:
+            self.flow_account_store.update_status(account_id, "need_login", message)
+        self._refresh_flow_accounts_combo()
+        if has_session:
+            self.flow_status_lbl.setText(f"✔ {message}")
+            self.flow_status_lbl.setStyleSheet("color: #16a34a; font-weight: bold; font-size: 11px;")
+            if self.runner and self.runner._paused:
+                self.runner.resume()
+        else:
+            self.flow_status_lbl.setText(f"⚠ {message}")
+            self.flow_status_lbl.setStyleSheet("color: #d97706; font-size: 11px;")
+        self._log(f"ℹ [Google Flow]: {message}")
+
+    def _open_flow_cookie_dialog(self, is_expired: bool = False) -> None:
+        selected_id = str(self.flow_account_combo.currentData() or "")
+        acc = self.flow_account_store.get(selected_id) if selected_id else None
+        current_cookie = acc.cookie_raw if acc else ""
+        dlg = PasteCookieDialog(
+            current_cookie=current_cookie,
+            parent=self,
+            is_expired=is_expired,
+            provider_name="Google Flow",
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            try:
+                updated = self.flow_provider.update_cookie(dlg.new_cookie)
+                setattr(self.settings, "playlist_flow_account_id", updated.account_id)
+                self.settings_changed.emit()
+                self._refresh_flow_accounts_combo()
+                self.flow_status_lbl.setText(
+                    f"✔ Đã lưu cookie Google Flow cho '{updated.combo_label}' ({len(updated.cookies)} cookie)."
+                )
+                self.flow_status_lbl.setStyleSheet("color: #16a34a; font-size: 11px;")
+                self._log(f"🔑 Đã cập nhật Cookie Google Flow cho '{updated.combo_label}'.")
+                if is_expired and self.runner and self.runner._paused:
+                    self.runner.resume()
+            except Exception as exc:
+                QMessageBox.critical(self, "Lỗi Cookie Google Flow", str(exc))
+        elif dlg.open_chrome_requested:
+            self._open_flow_login_browser()
+
+    def _check_flow_connection(self) -> None:
+        if self._flow_login_thread and self._flow_login_thread.isRunning():
+            self.flow_status_lbl.setText("⚠ Hãy đóng cửa sổ Chrome đăng nhập trước khi kiểm tra.")
+            self.flow_status_lbl.setStyleSheet("color: #d97706; font-size: 11px;")
+            return
+
+        ok, msg = self.flow_provider.check_health()
+        if not ok or self.busy:
+            self.flow_status_lbl.setText(f"{'✔' if ok else '❌'} {msg}")
+            self.flow_status_lbl.setStyleSheet(
+                "color: #16a34a; font-weight: bold; font-size: 11px;"
+                if ok
+                else "color: #dc2626; font-size: 11px;"
+            )
+            return
+
+        candidates = self.flow_provider._resolve_candidate_accounts()
+        if not candidates:
+            return
+        if self._flow_check_thread and self._flow_check_thread.isRunning():
+            return
+
+        target_acc = candidates[0]
+        self.btn_check_flow.setEnabled(False)
+        self.flow_status_lbl.setText(f"Đang kiểm tra đăng nhập Google Flow ({target_acc.name})...")
+        self.flow_status_lbl.setStyleSheet("color: #0284c7; font-size: 11px;")
+        start_url = getattr(self.settings, "veo_flow_start_url", VEO_FLOW_START_URL) or VEO_FLOW_START_URL
+        self._flow_check_thread = _PlaylistFlowCheckThread(
+            target_acc,
+            headless=self.flow_headless_check.isChecked(),
+            start_url=start_url,
+            parent=self,
+        )
+        self._flow_check_thread.check_finished.connect(self._on_flow_check_finished)
+        self._flow_check_thread.start()
+
+    def _on_flow_check_finished(self, account_id: str, ok: bool, detected_email: str, msg: str) -> None:
+        self._flow_check_thread = None
+        self.btn_check_flow.setEnabled(True)
+        status_key = "active" if ok else ("need_login" if "đăng nhập" in msg.lower() else "expired")
+        self.flow_account_store.update_status(account_id, status_key, msg)
+        if detected_email:
+            self.flow_account_store.update_email(account_id, detected_email)
+        self._refresh_flow_accounts_combo()
+        if ok:
+            self.flow_status_lbl.setText(f"✔ {msg} ({detected_email or account_id}) • Model: {self.flow_provider.model}")
+            self.flow_status_lbl.setStyleSheet("color: #16a34a; font-weight: bold; font-size: 11px;")
+        else:
+            self.flow_status_lbl.setText(f"❌ {msg}")
+            self.flow_status_lbl.setStyleSheet("color: #dc2626; font-size: 11px;")
+
+    def _ensure_flow_login_closed_before_run(self, provider_keys: set[str]) -> bool:
+        if "flow" in provider_keys and self._flow_login_thread and self._flow_login_thread.isRunning():
+            QMessageBox.warning(
+                self,
+                "Chrome đăng nhập đang mở",
+                "Cửa sổ Chrome đăng nhập Google Flow vẫn đang mở.\n\n"
+                "Hãy đóng cửa sổ Chrome đăng nhập trước để lưu phiên đầy đủ, rồi bấm bắt đầu lại.",
+            )
+            return False
+        return True
 
     def _on_wan_variant_changed(self) -> None:
         var = self.wan_variant_combo.currentData()
@@ -925,11 +1342,16 @@ class PlaylistStudioPage(QWidget):
             self._refresh_jobs_table()
 
         # Tạo và khởi chạy PlaylistBatchRunner
-        conflict_mode: ConflictResolution = self.conflict_combo.currentData() or "suffix"
-        providers_dict: Dict[str, IProvider] = {
-            "wan": self.wan_provider,
-            "muse": self.muse_provider,
+        pending_providers = {
+            j.provider_key
+            for j in self.queue_manager.jobs
+            if j.status != "Hoàn thành" or not Path(j.output_video_path).is_file()
         }
+        if not self._ensure_flow_login_closed_before_run(pending_providers):
+            return
+
+        conflict_mode: ConflictResolution = self.conflict_combo.currentData() or "suffix"
+        providers_dict = self._get_providers_map()
 
         self.runner = PlaylistBatchRunner(
             queue_manager=self.queue_manager,
@@ -998,11 +1420,11 @@ class PlaylistStudioPage(QWidget):
             QMessageBox.warning(self, "Chưa chọn thư mục", "Vui lòng chọn thư mục lưu video.")
             return
 
+        if not self._ensure_flow_login_closed_before_run({job.provider_key}):
+            return
+
         conflict_mode: ConflictResolution = self.conflict_combo.currentData() or "suffix"
-        providers_dict: Dict[str, IProvider] = {
-            "wan": self.wan_provider,
-            "muse": self.muse_provider,
-        }
+        providers_dict = self._get_providers_map()
 
         self.runner = PlaylistBatchRunner(
             queue_manager=self.queue_manager,
@@ -1064,9 +1486,14 @@ class PlaylistStudioPage(QWidget):
         self.overall_status_lbl.setText(msg)
 
     def _on_cookie_expired(self, error_msg: str) -> None:
-        self._log(f"⚠ PHÁT HIỆN COOKIE HẾT HẠN: {error_msg}")
-        # Mở dialog cho phép nhập cookie mới ngay lập tức
-        QTimer.singleShot(100, lambda: self._open_cookie_dialog(is_expired=True))
+        self._log(f"⚠ PHÁT HIỆN COOKIE/PHIÊN HẾT HẠN: {error_msg}")
+        paused_job = next((j for j in self.queue_manager.jobs if j.status == "Tạm dừng"), None)
+        active_prov = paused_job.provider_key if paused_job else str(self.provider_combo.currentData() or "muse")
+        if active_prov == "flow":
+            QTimer.singleShot(100, lambda: self._open_flow_cookie_dialog(is_expired=True))
+        else:
+            # Mở dialog cho phép nhập cookie mới ngay lập tức
+            QTimer.singleShot(100, lambda: self._open_cookie_dialog(is_expired=True))
 
     def _on_all_finished(self, success: bool, msg: str) -> None:
         self._set_running_ui(False)

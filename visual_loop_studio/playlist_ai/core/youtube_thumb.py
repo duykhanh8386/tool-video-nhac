@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import unicodedata
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -47,6 +48,9 @@ _SOURCE_ID_SUFFIX = re.compile(
     re.I,
 )
 _MEDIA_EXT_SUFFIX = re.compile(r"\.(?:mp3|wav|m4a|flac|ogg|aac|opus|mp4|m4v|mkv|mov|webm)\s*$", re.I)
+_KEYCAP_EMOJI_RE = re.compile(r"[0-9#*]\ufe0f?\u20e3")
+_TAG_SEQUENCE_RE = re.compile(r"[\U0001f3f3\U0001f3f4]\ufe0f?[\U000e0020-\U000e007f]+")
+_ZERO_WIDTH_CHARS = frozenset((0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF))
 _DURATION_TEXT_RE = re.compile(r"^\d+(?::[0-5]\d){1,2}$")
 _SKIP_SEARCH_KEYS = frozenset({
     "adSlotRenderer",
@@ -56,18 +60,77 @@ _SKIP_SEARCH_KEYS = frozenset({
     "reelShelfRenderer",
     "shortsLockupViewModel",
 })
+_UNAVAILABLE_REASON_MARKERS = (
+    "private",
+    "riêng tư",
+    "unavailable",
+    "không có sẵn",
+    "removed",
+    "đã bị xóa",
+    "terminated",
+    "copyright",
+    "bản quyền",
+    "members-only",
+    "hội viên",
+    "age",
+    "độ tuổi",
+)
+
+
+def strip_search_icons(text: str) -> str:
+    """Strip emojis/icons/pictographs while preserving all letters, marks, digits, and word punctuation."""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    raw = _KEYCAP_EMOJI_RE.sub(" ", raw)
+    raw = _TAG_SEQUENCE_RE.sub(" ", raw)
+    out: List[str] = []
+    for ch in raw:
+        cp = ord(ch)
+        if (
+            cp in _ZERO_WIDTH_CHARS
+            or 0xFE00 <= cp <= 0xFE0F
+            or 0xE0100 <= cp <= 0xE01EF
+            or 0xE0020 <= cp <= 0xE007F
+            or 0x1F3FB <= cp <= 0x1F3FF
+        ):
+            continue
+        cat = unicodedata.category(ch)
+        if (
+            cat in {"So", "Me", "Cc", "Cs"}
+            or 0x2190 <= cp <= 0x21FF
+            or 0x2300 <= cp <= 0x23FF
+            or 0x2460 <= cp <= 0x24FF
+            or 0x25A0 <= cp <= 0x27BF
+            or 0x27F0 <= cp <= 0x27FF
+            or 0x2900 <= cp <= 0x297F
+            or 0x2B00 <= cp <= 0x2BFF
+            or 0xE000 <= cp <= 0xF8FF
+            or 0xF0000 <= cp <= 0x10FFFF
+        ):
+            out.append(" ")
+            continue
+        out.append(ch)
+    return re.sub(r"\s+", " ", "".join(out)).strip()
 
 
 def extract_reference_video_id(title: str) -> str:
     """Extract an 11-char YouTube ID from a trailing `[video_id]` filename/title suffix."""
-    match = _SOURCE_ID_SUFFIX.search(str(title or "").strip())
+    raw = str(title or "").strip()
+    match = _SOURCE_ID_SUFFIX.search(raw)
+    if not match:
+        match = _SOURCE_ID_SUFFIX.search(strip_search_icons(raw))
     return match.group(1) if match else ""
 
 
 def clean_youtube_search_query(query: str) -> str:
-    """Strip trailing `[YouTube ID]` markers and media extensions before searching YouTube."""
-    text = _SOURCE_ID_SUFFIX.sub("", str(query or "").strip()).strip()
-    return _MEDIA_EXT_SUFFIX.sub("", text).strip()
+    """Strip trailing `[YouTube ID]` markers, media extensions, and emojis/icons before searching YouTube."""
+    raw = str(query or "").strip()
+    text = _SOURCE_ID_SUFFIX.sub("", raw).strip()
+    text = strip_search_icons(text)
+    text = _SOURCE_ID_SUFFIX.sub("", text).strip()
+    text = _MEDIA_EXT_SUFFIX.sub("", text).strip()
+    return strip_search_icons(text)
 
 
 def positive_seconds(value: Any) -> Optional[float]:
@@ -250,8 +313,16 @@ def _fetch_youtube_video_details_status(
 
     playability = player.get("playabilityStatus") or {}
     status = str(playability.get("status") or "").upper()
-    if status in {"ERROR", "UNPLAYABLE", "LOGIN_REQUIRED"}:
+    if status in {"ERROR", "UNPLAYABLE"}:
         return "unavailable", None
+    if status == "LOGIN_REQUIRED":
+        reason = str(playability.get("reason") or "").strip()
+        if not reason and isinstance(playability.get("messages"), list):
+            reason = " ".join(str(m).strip() for m in playability["messages"] if str(m).strip())
+        reason_low = reason.casefold()
+        if any(marker in reason_low for marker in _UNAVAILABLE_REASON_MARKERS):
+            return "unavailable", None
+        return "fetch_error", None
 
     details = player.get("videoDetails") or {}
     if str(details.get("videoId") or "") != vid:
@@ -413,14 +484,50 @@ def search_youtube_first_video(
                         resolved_sec=exact_sec,
                     )
 
-        # Priority 3: First ordinary video in search results
-        first_cand = candidates[0]
-        return build_result(
-            first_cand,
-            method="first",
-            label="Kết quả tìm kiếm đầu tiên",
-            resolved_sec=first_cand.get("duration_seconds"),
-        )
+        # Priority 3: First available ordinary video in search results (check up to 5)
+        max_fallback_reads = 5
+        fallback_checks = 0
+        for rank, cand in enumerate(candidates):
+            vid_id = cand["video_id"]
+            if vid_id not in watch_cache:
+                if fallback_checks >= max_fallback_reads:
+                    break
+                fallback_checks += 1
+            st, watched = read_watch(vid_id)
+            if st == "unavailable":
+                continue
+            label = (
+                "Kết quả tìm kiếm đầu tiên"
+                if rank == 0
+                else f"Kết quả tìm kiếm khả dụng đầu tiên (#{rank + 1})"
+            )
+            if st == "ok" and watched:
+                merged = {
+                    **cand,
+                    "title": watched.get("title") or cand.get("title"),
+                    "thumbnails": watched.get("thumbnails") or cand.get("thumbnails") or [],
+                }
+                return build_result(
+                    merged,
+                    method="first",
+                    label=label,
+                    resolved_sec=watched.get("duration_seconds") or cand.get("duration_seconds"),
+                )
+            return build_result(
+                cand,
+                method="first",
+                label=label,
+                resolved_sec=cand.get("duration_seconds"),
+            )
+        if len(candidates) > max_fallback_reads:
+            next_cand = candidates[max_fallback_reads]
+            return build_result(
+                next_cand,
+                method="first",
+                label=f"Kết quả tìm kiếm khả dụng đầu tiên (#{max_fallback_reads + 1})",
+                resolved_sec=next_cand.get("duration_seconds"),
+            )
+        return None
 
     # Regex fallback when ytInitialData JSON was unavailable
     vids = re.findall(r"/watch\?v=([a-zA-Z0-9_-]{11})", html)
