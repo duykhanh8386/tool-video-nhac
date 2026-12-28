@@ -822,12 +822,12 @@ class TestPlaylistAI(unittest.TestCase):
                 patch("playlist_ai.providers.veo_flow_provider._has_new_project_button", return_value=False),
                 patch("playlist_ai.providers.veo_flow_provider.apply_flow_settings", side_effect=fake_apply),
                 patch("playlist_ai.providers.veo_flow_provider._attach_image_to_flow_composer", return_value=True) as mock_attach,
-                patch("playlist_ai.providers.veo_flow_provider.fill_flow_prompt", return_value=True),
-                patch("playlist_ai.providers.veo_flow_provider.submit_flow_prompt", return_value=True),
+                patch("playlist_ai.providers.veo_flow_provider._fill_flow_prosemirror_prompt", return_value=True),
+                patch("playlist_ai.providers.veo_flow_provider._submit_flow_prompt_button", return_value=True),
                 patch("playlist_ai.providers.veo_flow_provider._wait_composer_cleared", return_value=True),
                 patch("playlist_ai.providers.veo_flow_provider.check_flow_page_errors", return_value=("", "")),
                 patch("playlist_ai.providers.veo_flow_provider.count_flow_failed_cards", return_value=(0, "")),
-                patch("playlist_ai.providers.veo_flow_provider.snapshot_flow_videos", side_effect=[[], [{"index": 0, "kind": "tile", "key": "tile_1", "img_src": "https://cdn/t1.jpg"}]]),
+                patch("playlist_ai.providers.veo_flow_provider.snapshot_flow_videos", side_effect=[[], [], [{"index": 0, "kind": "tile", "key": "tile_1", "img_src": "https://cdn/t1.jpg"}]]),
                 patch("playlist_ai.providers.veo_flow_provider.download_flow_video_1080p", side_effect=fake_dl),
                 patch("playlist_ai.providers.veo_flow_provider.ensure_video_1080p", side_effect=fake_ensure_1080p),
                 patch("playlist_ai.providers.veo_flow_provider.time.sleep", return_value=None),
@@ -851,11 +851,11 @@ class TestPlaylistAI(unittest.TestCase):
                 patch("playlist_ai.providers.veo_flow_provider.ensure_flow_project_workspace", return_value=True),
                 patch("playlist_ai.providers.veo_flow_provider.apply_flow_settings", side_effect=fake_apply),
                 patch("playlist_ai.providers.veo_flow_provider._attach_image_to_flow_composer", return_value=True) as mock_attach_2,
-                patch("playlist_ai.providers.veo_flow_provider.fill_flow_prompt", return_value=True),
-                patch("playlist_ai.providers.veo_flow_provider.submit_flow_prompt", return_value=True),
+                patch("playlist_ai.providers.veo_flow_provider._fill_flow_prosemirror_prompt", return_value=True),
+                patch("playlist_ai.providers.veo_flow_provider._submit_flow_prompt_button", return_value=True),
                 patch("playlist_ai.providers.veo_flow_provider._wait_composer_cleared", return_value=True),
                 patch("playlist_ai.providers.veo_flow_provider.check_flow_page_errors", return_value=("", "")),
-                patch("playlist_ai.providers.veo_flow_provider.snapshot_flow_videos", return_value=[{"index": 0, "kind": "tile", "key": "tile_2", "img_src": "https://cdn/t2.jpg"}]),
+                patch("playlist_ai.providers.veo_flow_provider.snapshot_flow_videos", side_effect=[[], [{"index": 0, "kind": "tile", "key": "tile_2", "img_src": "https://cdn/t2.jpg"}]]),
                 patch("playlist_ai.providers.veo_flow_provider.download_flow_video_1080p", side_effect=fake_dl),
                 patch("playlist_ai.providers.veo_flow_provider.ensure_video_1080p", side_effect=fake_ensure_1080p),
                 patch("playlist_ai.providers.veo_flow_provider.time.sleep", return_value=None),
@@ -928,8 +928,8 @@ class TestPlaylistAI(unittest.TestCase):
                 patch("playlist_ai.providers.veo_flow_provider._has_new_project_button", return_value=False),
                 patch("playlist_ai.providers.veo_flow_provider._dismiss_flow_dialogs"),
                 patch("playlist_ai.providers.veo_flow_provider.apply_flow_settings", side_effect=fake_apply),
-                patch("playlist_ai.providers.veo_flow_provider.fill_flow_prompt", return_value=True),
-                patch("playlist_ai.providers.veo_flow_provider.submit_flow_prompt", side_effect=fake_submit),
+                patch("playlist_ai.providers.veo_flow_provider._fill_flow_prosemirror_prompt", return_value=True),
+                patch("playlist_ai.providers.veo_flow_provider._submit_flow_prompt_button", side_effect=lambda _drv, timeout=15.0: fake_submit(_drv)),
                 patch("playlist_ai.providers.veo_flow_provider._wait_composer_cleared", return_value=True),
                 patch("playlist_ai.providers.veo_flow_provider.check_flow_page_errors", side_effect=fake_check),
                 patch("playlist_ai.providers.veo_flow_provider.count_flow_failed_cards", return_value=(0, "")),
@@ -1188,52 +1188,133 @@ class TestPlaylistAI(unittest.TestCase):
             img = Path(tmp_dir) / "thumb.png"
             img.write_bytes(b"p" * 4096)
 
-            # 1. Frames mode: clicks 'Bắt đầu' slot, captures dynamic <input type='file'> via interceptor
+            # 1. Primary CDP drop dispatches ONCE, waits for flow-prompt-box image, NEVER opens 'Bắt đầu' modal
             mock_driver = MagicMock()
-            fake_input = MagicMock()
-            attached_state = {"count": 0}
-            mock_driver.execute_script.side_effect = lambda *_a, **_kw: None
+            mock_driver.execute_script.side_effect = [
+                {"x": 500, "y": 700},  # flow-prompt-box rect
+                True,                  # flow-prompt-box-drop-zone appeared
+            ]
 
             with (
                 patch("playlist_ai.providers.veo_flow_provider._clear_composer_attached_images", return_value=0),
-                patch("playlist_ai.providers.veo_flow_provider._count_composer_attached_images", side_effect=lambda _d: attached_state["count"]),
-                patch("playlist_ai.providers.veo_flow_provider._click_composer_image_slot", return_value="bắt đầu") as mock_slot,
-                patch("playlist_ai.providers.veo_flow_provider._find_image_file_inputs", return_value=[]),
-                patch("playlist_ai.providers.veo_flow_provider._install_file_input_interceptor", return_value=True) as mock_install,
-                patch("playlist_ai.providers.veo_flow_provider._restore_file_input_interceptor") as mock_restore,
-                patch("playlist_ai.providers.veo_flow_provider._click_upload_option_in_overlay", return_value="tải hình ảnh lên"),
-                patch("playlist_ai.providers.veo_flow_provider._get_captured_file_input", return_value=fake_input),
-                patch("playlist_ai.providers.veo_flow_provider._wait_composer_image_attached", return_value=True),
-                patch("playlist_ai.providers.veo_flow_provider._dismiss_flow_overlays"),
+                patch("playlist_ai.providers.veo_flow_provider._count_composer_attached_images", return_value=0),
+                patch("playlist_ai.providers.veo_flow_provider._wait_flow_prompt_box_upload_complete", return_value=True) as mock_wait,
+                patch("playlist_ai.providers.veo_flow_provider._click_composer_image_slot") as mock_slot,
+                patch("playlist_ai.providers.veo_flow_provider._attach_via_frames_modal_once") as mock_modal,
                 patch("playlist_ai.providers.veo_flow_provider.time.sleep", return_value=None),
             ):
                 ok = _attach_image_to_flow_composer(mock_driver, img, mode="frames")
                 self.assertTrue(ok)
-                mock_slot.assert_called_with(mock_driver, "frames")
-                mock_install.assert_called_once()
-                fake_input.send_keys.assert_called_once_with(str(img.resolve()))
-                mock_restore.assert_called_once()
+                cdp_types = [c.args[1]["type"] for c in mock_driver.execute_cdp_cmd.call_args_list]
+                self.assertEqual(cdp_types, ["dragEnter", "dragOver", "drop"])
+                self.assertEqual(
+                    mock_driver.execute_cdp_cmd.call_args_list[2].args[1]["data"]["files"],
+                    [str(img.resolve())],
+                )
+                mock_wait.assert_called_once()
+                mock_slot.assert_not_called()
+                mock_modal.assert_not_called()
 
-            # 2. Image mode: falls back to DataTransfer when no file input exists
+            # 2. When CDP drop WAS dispatched but upload times out -> returns False WITHOUT re-uploading
+            mock_driver2 = MagicMock()
+            mock_driver2.execute_script.side_effect = [
+                {"x": 500, "y": 700},
+                True,
+            ]
             with (
                 patch("playlist_ai.providers.veo_flow_provider._clear_composer_attached_images", return_value=0),
                 patch("playlist_ai.providers.veo_flow_provider._count_composer_attached_images", return_value=0),
-                patch("playlist_ai.providers.veo_flow_provider._click_composer_image_slot", return_value="+") as mock_slot2,
-                patch("playlist_ai.providers.veo_flow_provider._find_image_file_inputs", return_value=[]),
-                patch("playlist_ai.providers.veo_flow_provider._install_file_input_interceptor", return_value=True),
-                patch("playlist_ai.providers.veo_flow_provider._restore_file_input_interceptor"),
-                patch("playlist_ai.providers.veo_flow_provider._click_upload_option_in_overlay", return_value=""),
-                patch("playlist_ai.providers.veo_flow_provider._get_captured_file_input", return_value=None),
-                patch("playlist_ai.providers.veo_flow_provider._dismiss_flow_overlays"),
-                patch("playlist_ai.providers.veo_flow_provider.attach_flow_reference_image", return_value=False),
-                patch("playlist_ai.providers.veo_flow_provider._attach_via_datatransfer", return_value=True) as mock_dt,
-                patch("playlist_ai.providers.veo_flow_provider._wait_composer_image_attached", return_value=True),
+                patch("playlist_ai.providers.veo_flow_provider._wait_flow_prompt_box_upload_complete", return_value=False) as mock_wait2,
+                patch("playlist_ai.providers.veo_flow_provider._attach_via_frames_modal_once") as mock_modal2,
+                patch("playlist_ai.providers.veo_flow_provider._attach_via_datatransfer") as mock_dt2,
                 patch("playlist_ai.providers.veo_flow_provider.time.sleep", return_value=None),
             ):
-                ok2 = _attach_image_to_flow_composer(mock_driver, img, mode="image")
-                self.assertTrue(ok2)
-                mock_slot2.assert_called_with(mock_driver, "image")
-                mock_dt.assert_called_once()
+                ok2 = _attach_image_to_flow_composer(mock_driver2, img, mode="frames")
+                self.assertFalse(ok2)
+                self.assertEqual(
+                    sum(1 for c in mock_driver2.execute_cdp_cmd.call_args_list if c.args[1]["type"] == "drop"),
+                    1,
+                )
+                mock_wait2.assert_called_once()
+                mock_modal2.assert_not_called()
+                mock_dt2.assert_not_called()
+
+            # 3. When CDP dragEnter does NOT show flow-prompt-box-drop-zone in frames mode:
+            #    fallback opens 'Bắt đầu', uploads once, waits for item ready, and clicks 'Thêm vào câu lệnh'.
+            mock_driver3 = MagicMock()
+            fake_input = MagicMock()
+            with (
+                patch("playlist_ai.providers.veo_flow_provider._clear_composer_attached_images", return_value=0),
+                patch("playlist_ai.providers.veo_flow_provider._count_composer_attached_images", return_value=0),
+                patch("playlist_ai.providers.veo_flow_provider._drop_image_onto_flow_prompt_box", return_value=("no_drop_zone", False)),
+                patch("playlist_ai.providers.veo_flow_provider._click_composer_image_slot", return_value="bắt đầu") as mock_slot3,
+                patch("playlist_ai.providers.veo_flow_provider._install_file_input_interceptor", return_value=True) as mock_install,
+                patch("playlist_ai.providers.veo_flow_provider._restore_file_input_interceptor") as mock_restore,
+                patch("playlist_ai.providers.veo_flow_provider._click_upload_option_in_overlay", return_value="tải nội dung lên"),
+                patch("playlist_ai.providers.veo_flow_provider._get_captured_file_input", return_value=fake_input),
+                patch("playlist_ai.providers.veo_flow_provider._wait_modal_top_item_ready_and_select", return_value=True) as mock_sel,
+                patch("playlist_ai.providers.veo_flow_provider._click_add_to_prompt_in_modal", return_value=True) as mock_add,
+                patch("playlist_ai.providers.veo_flow_provider._wait_flow_prompt_box_upload_complete", return_value=True),
+                patch("playlist_ai.providers.veo_flow_provider._dismiss_flow_overlays"),
+                patch("playlist_ai.providers.veo_flow_provider.time.sleep", return_value=None),
+            ):
+                ok3 = _attach_image_to_flow_composer(mock_driver3, img, mode="frames")
+                self.assertTrue(ok3)
+                mock_slot3.assert_called_once_with(mock_driver3, "frames")
+                mock_install.assert_called_once()
+                fake_input.send_keys.assert_called_once_with(str(img.resolve()))
+                mock_restore.assert_called_once()
+                mock_sel.assert_called_once()
+                mock_add.assert_called_once()
+
+    def test_fill_flow_prosemirror_prompt_multiline_and_submit_waits_enabled(self):
+        from selenium.webdriver.common.keys import Keys
+        from playlist_ai.providers.veo_flow_provider import (
+            _fill_flow_prosemirror_prompt,
+            _submit_flow_prompt_button,
+        )
+
+        # 1. Multiline prompt uses Shift+Enter between lines (no premature Enter submit)
+        mock_driver = MagicMock()
+        mock_editor = MagicMock()
+        mock_driver.execute_script.side_effect = [
+            mock_editor,                    # find ProseMirror
+            None,                           # scrollIntoView
+            "line 1 line 2",                # read back textContent
+        ]
+        chain_instance = MagicMock()
+        chain_instance.key_down.return_value = chain_instance
+        chain_instance.send_keys.return_value = chain_instance
+        chain_instance.key_up.return_value = chain_instance
+        chain_instance.perform.return_value = None
+
+        with (
+            patch("selenium.webdriver.common.action_chains.ActionChains", return_value=chain_instance),
+            patch("playlist_ai.providers.veo_flow_provider.time.sleep", return_value=None),
+        ):
+            ok = _fill_flow_prosemirror_prompt(mock_driver, "line 1\nline 2")
+        self.assertTrue(ok)
+        mock_editor.click.assert_called_once()
+        # Shift+Enter sequence was sent once between the two lines
+        key_down_args = [c.args[0] for c in chain_instance.key_down.call_args_list]
+        self.assertIn(Keys.CONTROL, key_down_args)
+        self.assertIn(Keys.SHIFT, key_down_args)
+        send_args = [c.args[0] for c in chain_instance.send_keys.call_args_list]
+        self.assertIn("line 1", send_args)
+        self.assertIn(Keys.ENTER, send_args)
+        self.assertIn("line 2", send_args)
+
+        # 2. Submit button waits until enabled before succeeding
+        mock_driver_sub = MagicMock()
+        mock_driver_sub.execute_script.side_effect = [
+            {"state": "disabled"},
+            {"state": "disabled"},
+            {"state": "clicked"},
+        ]
+        with patch("playlist_ai.providers.veo_flow_provider.time.sleep", return_value=None):
+            ok_sub = _submit_flow_prompt_button(mock_driver_sub, timeout=5.0)
+        self.assertTrue(ok_sub)
+        self.assertEqual(mock_driver_sub.execute_script.call_count, 3)
 
     def test_veo_flow_provider_redesign_image_nano_banana_3(self):
         from auth.veo_flow_auth import VeoFlowAccountStore
@@ -1269,13 +1350,17 @@ class TestPlaylistAI(unittest.TestCase):
                 )
                 return {"model": image_model, "resolution": image_resolution, "thinking": image_thinking}
 
-            def fake_dl_img(_drv, _it, _dl_dir, dest, **_kw):
+            downloaded_items: list[dict] = []
+
+            def fake_dl_img(_drv, item, _dl_dir, dest, **_kw):
+                downloaded_items.append(item)
                 Path(dest).parent.mkdir(parents=True, exist_ok=True)
                 Path(dest).write_bytes(b"n" * 6000)
                 return Path(dest)
 
             mock_driver = MagicMock()
-            new_card = {"index": 0, "kind": "tile", "key": "img_card_1", "img_src": "https://cdn/new_2k.png", "card_id": "card_img_1"}
+            ref_card = {"index": 0, "kind": "tile", "key": "uploaded_ref_1", "img_src": "https://cdn/uploaded_ref.png", "card_id": "card_ref_1"}
+            new_card = {"index": 1, "kind": "tile", "key": "img_card_1", "img_src": "https://cdn/new_2k.png", "card_id": "card_img_1"}
 
             with (
                 patch("playlist_ai.providers.veo_flow_provider.detect_veo_browser", return_value=("chrome", root / "chrome.exe")),
@@ -1286,12 +1371,13 @@ class TestPlaylistAI(unittest.TestCase):
                 patch("playlist_ai.providers.veo_flow_provider._has_new_project_button", return_value=False),
                 patch("playlist_ai.providers.veo_flow_provider._apply_flow_image_settings", side_effect=fake_img_settings),
                 patch("playlist_ai.providers.veo_flow_provider._attach_image_to_flow_composer", return_value=True) as mock_attach,
-                patch("playlist_ai.providers.veo_flow_provider.fill_flow_prompt", return_value=True) as mock_fill,
-                patch("playlist_ai.providers.veo_flow_provider.submit_flow_prompt", return_value=True),
+                patch("playlist_ai.providers.veo_flow_provider._fill_flow_prosemirror_prompt", return_value=True) as mock_fill,
+                patch("playlist_ai.providers.veo_flow_provider._submit_flow_prompt_button", return_value=True) as mock_submit,
                 patch("playlist_ai.providers.veo_flow_provider._wait_composer_cleared", return_value=True),
                 patch("playlist_ai.providers.veo_flow_provider.check_flow_page_errors", return_value=("", "")),
                 patch("playlist_ai.providers.veo_flow_provider.count_flow_failed_cards", return_value=(0, "")),
-                patch("playlist_ai.providers.veo_flow_provider.snapshot_flow_videos", side_effect=[[], [], [new_card]]),
+                # 1: open session ([]), 2: pre-submit AFTER upload ([ref_card]), 3: poll ([ref_card, new_card])
+                patch("playlist_ai.providers.veo_flow_provider.snapshot_flow_videos", side_effect=[[], [ref_card], [ref_card, new_card]]),
                 patch("playlist_ai.providers.veo_flow_provider._download_flow_generated_image", side_effect=fake_dl_img),
                 patch("playlist_ai.providers.veo_flow_provider._mark_video_card_downloaded") as mock_mark,
                 patch("playlist_ai.providers.veo_flow_provider.time.sleep", return_value=None),
@@ -1318,7 +1404,12 @@ class TestPlaylistAI(unittest.TestCase):
             mock_attach.assert_called_once()
             self.assertEqual(mock_attach.call_args.kwargs.get("mode"), "image")
             mock_fill.assert_called_once_with(mock_driver, DEFAULT_FLOW_IMAGE_REDESIGN_PROMPT)
+            mock_submit.assert_called_once()
             mock_mark.assert_called_once()
+            # Uploaded reference card MUST be skipped; only newly generated card is downloaded
+            self.assertEqual(len(downloaded_items), 1)
+            self.assertEqual(downloaded_items[0]["key"], "img_card_1")
+            self.assertIn("uploaded_ref_1", prov._known_video_keys)
             # Generated image card must be recorded in _known_video_keys so Stage 2 doesn't mistake it for a video!
             self.assertIn("img_card_1", prov._known_video_keys)
             self.assertIn("https://cdn/new_2k.png", prov._known_video_keys)

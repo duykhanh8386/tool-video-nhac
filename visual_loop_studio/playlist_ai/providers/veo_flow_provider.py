@@ -80,6 +80,15 @@ DEFAULT_FLOW_IMAGE_REDESIGN_PROMPT = (
     "thay background và font chữ phù hợp tạo ảnh chuyên nghiệp hơn"
 )
 
+# Google Flow DOM selectors (aligned with phoma's verified Flow automation)
+_FLOW_PROMPT_BOX_SEL = "flow-prompt-box"
+_FLOW_DROP_ZONE_SEL = "flow-prompt-box-drop-zone"
+_FLOW_SETTINGS_PANEL_SEL = "flow-prompt-box-settings"
+_FLOW_SETTINGS_TRIGGER_SEL = "flow-base-prompt-box button.settings-trigger-button"
+_FLOW_PROSEMIRROR_SEL = 'flow-base-prompt-box flow-rich-text-editor .ProseMirror[contenteditable="true"]'
+_FLOW_SUBMIT_BTN_SEL = 'flow-base-prompt-box flow-generate-icon-button button[type="submit"]'
+_FLOW_MODEL_MENU_ITEM_SEL = '[role="menu"].flow-model-picker-panel button[role="menuitem"]'
+
 
 def _natural_account_key(account: VeoFlowAccount) -> list[int | str]:
     raw = account.name or account.account_id
@@ -143,28 +152,31 @@ def _confirm_flow_image_crop_if_needed(driver: Any) -> bool:
 
 
 def _clear_composer_attached_images(driver: Any) -> int:
-    """Remove stale attached images/chips strictly inside the composer box (never touching gallery/sidebar)."""
+    """Remove stale attached images/chips strictly inside flow-prompt-box (never touching gallery/sidebar)."""
     script = """
-        const isSidebar = el => !!el.closest('aside, nav, header, .settings-content');
+        const isSidebar = el => !!el.closest('aside, nav, header, .settings-content, flow-prompt-box-settings');
         const isVis = el => {
             if (!el) return false;
             const r = el.getBoundingClientRect();
             return r.width > 0 && r.height > 0;
         };
-        const cands = Array.from(document.querySelectorAll('textarea, [contenteditable="true"][role="textbox"], [contenteditable="true"]'))
-            .filter(el => {
-                if (isSidebar(el) || !isVis(el)) return false;
-                const ph = ((el.getAttribute('placeholder') || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
-                return !ph.includes('search') && !ph.includes('tìm kiếm');
-            });
-        const composer = cands[cands.length - 1];
-        if (!composer) return 0;
-        let container = composer.parentElement;
-        for (let d = 0; d < 6 && container && !['MAIN', 'BODY', 'HEADER', 'NAV', 'ASIDE'].includes(container.tagName); d++) {
-            const imgs = Array.from(container.querySelectorAll('img')).filter(im => isVis(im) && im.getBoundingClientRect().width >= 28);
-            const hasSlots = /bắt đầu|kết thúc|start|end/.test((container.innerText || '').toLowerCase());
-            if (imgs.length || hasSlots || container.tagName === 'FORM') break;
-            container = container.parentElement;
+        let container = document.querySelector('flow-prompt-box');
+        if (!isVis(container)) {
+            const cands = Array.from(document.querySelectorAll('textarea, [contenteditable="true"][role="textbox"], [contenteditable="true"]'))
+                .filter(el => {
+                    if (isSidebar(el) || !isVis(el)) return false;
+                    const ph = ((el.getAttribute('placeholder') || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+                    return !ph.includes('search') && !ph.includes('tìm kiếm');
+                });
+            const composer = cands[cands.length - 1];
+            if (!composer) return 0;
+            container = composer.parentElement;
+            for (let d = 0; d < 6 && container && !['MAIN', 'BODY', 'HEADER', 'NAV', 'ASIDE'].includes(container.tagName); d++) {
+                const imgs = Array.from(container.querySelectorAll('img')).filter(im => isVis(im) && im.getBoundingClientRect().width >= 24);
+                const hasSlots = /bắt đầu|kết thúc|start|end/.test((container.innerText || '').toLowerCase());
+                if (imgs.length || hasSlots || container.tagName === 'FORM') break;
+                container = container.parentElement;
+            }
         }
         if (!container) return 0;
         let removed = 0;
@@ -172,7 +184,6 @@ def _clear_composer_attached_images(driver: Any) -> int:
             if (isSidebar(b) || !isVis(b) || b.disabled) return false;
             const txt = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).replace(/\\s+/g, ' ').trim().toLowerCase();
             if (!/(close|remove|delete|clear|xóa|xoá|bỏ|gỡ)/.test(txt)) return false;
-            // Ensure button sits near an attached preview image/chip
             let p = b.parentElement;
             for (let i = 0; i < 4 && p && p !== container.parentElement; i++) {
                 if (p.querySelector('img')) return true;
@@ -195,55 +206,204 @@ def _clear_composer_attached_images(driver: Any) -> int:
         return 0
 
 
-def _count_composer_attached_images(driver: Any) -> int:
-    """Count visible attached reference images inside the composer area."""
+def _inspect_composer_upload_state(driver: Any) -> dict[str, Any]:
+    """Return loaded image count and whether flow-prompt-box still shows an active upload indicator."""
     script = """
-        const isSidebar = el => !!el.closest('aside, nav, header, .settings-content');
+        const isSidebar = el => !!el.closest('aside, nav, header, .settings-content, flow-prompt-box-settings');
         const isVis = el => {
             if (!el) return false;
             const r = el.getBoundingClientRect();
             return r.width > 0 && r.height > 0;
         };
-        const cands = Array.from(document.querySelectorAll('textarea, [contenteditable="true"][role="textbox"], [contenteditable="true"]'))
-            .filter(el => {
-                if (isSidebar(el) || !isVis(el)) return false;
-                const ph = ((el.getAttribute('placeholder') || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
-                return !ph.includes('search') && !ph.includes('tìm kiếm');
-            });
-        const composer = cands[cands.length - 1];
-        if (!composer) return 0;
-        let container = composer.parentElement;
-        for (let d = 0; d < 6 && container && !['MAIN', 'BODY', 'HEADER', 'NAV', 'ASIDE'].includes(container.tagName); d++) {
-            const imgs = Array.from(container.querySelectorAll('img')).filter(im => {
-                if (!isVis(im)) return false;
-                const r = im.getBoundingClientRect();
-                const alt = (im.getAttribute('alt') || '').toLowerCase();
-                return r.width >= 26 && r.height >= 26 && !alt.includes('avatar') && !alt.includes('profile');
-            });
-            const hasSlots = /bắt đầu|kết thúc|start|end/.test((container.innerText || '').toLowerCase());
-            if (imgs.length || hasSlots || container.tagName === 'FORM') {
-                return imgs.length;
+        let container = document.querySelector('flow-prompt-box');
+        if (!isVis(container)) {
+            const cands = Array.from(document.querySelectorAll('textarea, [contenteditable="true"][role="textbox"], [contenteditable="true"]'))
+                .filter(el => {
+                    if (isSidebar(el) || !isVis(el)) return false;
+                    const ph = ((el.getAttribute('placeholder') || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+                    return !ph.includes('search') && !ph.includes('tìm kiếm');
+                });
+            const composer = cands[cands.length - 1];
+            if (!composer) return { total_imgs: 0, loaded_imgs: 0, uploading: false };
+            container = composer.parentElement;
+            for (let d = 0; d < 6 && container && !['MAIN', 'BODY', 'HEADER', 'NAV', 'ASIDE'].includes(container.tagName); d++) {
+                const imgs = Array.from(container.querySelectorAll('img')).filter(im => isVis(im));
+                const hasSlots = /bắt đầu|kết thúc|start|end/.test((container.innerText || '').toLowerCase());
+                if (imgs.length || hasSlots || container.tagName === 'FORM') break;
+                container = container.parentElement;
             }
-            container = container.parentElement;
         }
-        return 0;
+        if (!container) return { total_imgs: 0, loaded_imgs: 0, uploading: false };
+        const allImgs = Array.from(container.querySelectorAll('img')).filter(im => {
+            if (!isVis(im)) return false;
+            const r = im.getBoundingClientRect();
+            const alt = (im.getAttribute('alt') || '').toLowerCase();
+            return r.width >= 24 && r.height >= 24 && !alt.includes('avatar') && !alt.includes('profile');
+        });
+        const loadedImgs = allImgs.filter(im => im.complete && im.naturalWidth > 0);
+        const hasSpinner = Array.from(container.querySelectorAll('mat-spinner, mat-progress-spinner, mat-progress-bar, [role="progressbar"], .loading, .spinner'))
+            .some(isVis);
+        const boxText = (container.innerText || '').replace(/\\s+/g, ' ').trim();
+        const hasPercent = /\\b\\d{1,3}\\s*%/.test(boxText);
+        const submitBtn = container.querySelector('flow-generate-icon-button button[type="submit"]');
+        const submitDisabled = submitBtn ? Boolean(submitBtn.disabled || submitBtn.getAttribute('aria-disabled') === 'true') : false;
+        return {
+            total_imgs: allImgs.length,
+            loaded_imgs: loadedImgs.length,
+            uploading: Boolean(hasSpinner || hasPercent),
+            submit_disabled: submitDisabled,
+        };
     """
     try:
-        res = driver.execute_script(script)
-        return max(0, int(res or 0))
+        data = driver.execute_script(script)
+        if isinstance(data, dict):
+            return {
+                "total_imgs": max(0, int(data.get("total_imgs") or 0)),
+                "loaded_imgs": max(0, int(data.get("loaded_imgs") or 0)),
+                "uploading": bool(data.get("uploading")),
+                "submit_disabled": bool(data.get("submit_disabled")),
+            }
     except Exception:
-        return 0
+        pass
+    return {"total_imgs": 0, "loaded_imgs": 0, "uploading": False, "submit_disabled": False}
+
+
+def _count_composer_attached_images(driver: Any) -> int:
+    """Count visible loaded attached reference images inside flow-prompt-box."""
+    return int(_inspect_composer_upload_state(driver).get("loaded_imgs") or 0)
+
+
+def _wait_flow_prompt_box_upload_complete(
+    driver: Any,
+    before_img_count: int,
+    timeout: float = 35.0,
+) -> bool:
+    """Wait until flow-prompt-box shows a loaded reference image (> before_img_count) and upload finishes."""
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    chip_seen_at: Optional[float] = None
+    while time.monotonic() < deadline:
+        _confirm_flow_image_crop_if_needed(driver)
+        state = _inspect_composer_upload_state(driver)
+        loaded_imgs = int(state.get("loaded_imgs") or 0)
+        uploading = bool(state.get("uploading"))
+
+        if loaded_imgs > before_img_count:
+            if not uploading:
+                time.sleep(0.4)
+                return True
+            if chip_seen_at is None:
+                chip_seen_at = time.monotonic()
+            elif time.monotonic() - chip_seen_at >= 10.0:
+                return True
+        time.sleep(0.45)
+    return False
 
 
 def _wait_composer_image_attached(driver: Any, baseline_count: int, timeout: float = 8.0) -> bool:
-    deadline = time.monotonic() + max(0.5, float(timeout))
-    while time.monotonic() < deadline:
-        _confirm_flow_image_crop_if_needed(driver)
-        if _count_composer_attached_images(driver) > baseline_count:
-            time.sleep(0.5)
-            return True
-        time.sleep(0.35)
-    return False
+    return _wait_flow_prompt_box_upload_complete(driver, baseline_count, timeout=timeout)
+
+
+def _drop_image_onto_flow_prompt_box(
+    driver: Any,
+    image_path: Path,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> tuple[str, bool]:
+    """
+    Upload image via CDP Input.dispatchDragEvent directly onto flow-prompt-box
+    (matching phoma's CS/U1 workflow: dragEnter -> wait flow-prompt-box-drop-zone -> dragOver -> drop).
+
+    Returns (status, dispatched):
+      - ("dropped", True): drop event was dispatched — caller MUST NOT upload a duplicate copy.
+      - ("no_drop_zone", False): dragEnter did not trigger drop zone — no upload sent.
+      - ("no_cdp", False): driver does not support execute_cdp_cmd — no upload sent.
+      - ("no_box", False): flow-prompt-box not found — no upload sent.
+    """
+    log_cb = log_cb or (lambda _m: None)
+    if not hasattr(driver, "execute_cdp_cmd"):
+        return "no_cdp", False
+
+    img = Path(image_path).resolve()
+    rect_js = """
+        const isVis = el => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        let box = document.querySelector('flow-prompt-box');
+        if (!isVis(box)) {
+            const cands = Array.from(document.querySelectorAll('flow-base-prompt-box, textarea, [contenteditable="true"]'))
+                .filter(el => !el.closest('aside, nav, header, .settings-content, flow-prompt-box-settings') && isVis(el));
+            box = cands[cands.length - 1] || null;
+        }
+        if (!box) return null;
+        box.scrollIntoView({block: 'center'});
+        const r = box.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return null;
+        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    """
+    try:
+        box = driver.execute_script(rect_js)
+    except Exception:
+        return "no_box", False
+
+    if not isinstance(box, dict) or box.get("x") is None or box.get("y") is None:
+        return "no_box", False
+
+    cx = int(box["x"])
+    cy = int(box["y"])
+    drag_data = {"items": [], "files": [str(img)], "dragOperationsMask": 1}
+
+    try:
+        driver.execute_cdp_cmd(
+            "Input.dispatchDragEvent",
+            {"type": "dragEnter", "x": cx, "y": cy, "data": drag_data},
+        )
+    except Exception as exc:
+        log_cb(f"⚠ CDP dragEnter lỗi: {exc}")
+        return "no_cdp", False
+
+    drop_zone_appeared = False
+    dz_deadline = time.monotonic() + 5.0
+    while time.monotonic() < dz_deadline:
+        try:
+            has_dz = bool(
+                driver.execute_script(
+                    "return Boolean(document.querySelector(arguments[0]));",
+                    _FLOW_DROP_ZONE_SEL,
+                )
+            )
+            if has_dz:
+                drop_zone_appeared = True
+                break
+        except Exception:
+            break
+        time.sleep(0.15)
+
+    if not drop_zone_appeared:
+        try:
+            driver.execute_cdp_cmd(
+                "Input.dispatchDragEvent",
+                {"type": "dragCancel", "x": cx, "y": cy, "data": drag_data},
+            )
+        except Exception:
+            pass
+        return "no_drop_zone", False
+
+    try:
+        driver.execute_cdp_cmd(
+            "Input.dispatchDragEvent",
+            {"type": "dragOver", "x": cx, "y": cy, "data": drag_data},
+        )
+        driver.execute_cdp_cmd(
+            "Input.dispatchDragEvent",
+            {"type": "drop", "x": cx, "y": cy, "data": drag_data},
+        )
+    except Exception as exc:
+        log_cb(f"⚠ CDP drop lỗi: {exc}")
+        return "dropped", True
+
+    log_cb(f"📤 Đã thả ảnh vào flow-prompt-box (CDP drop): {img.name}")
+    return "dropped", True
 
 
 def _find_image_file_inputs(driver: Any) -> list[Any]:
@@ -562,6 +722,141 @@ def _attach_via_datatransfer(driver: Any, image_path: Path) -> bool:
         return False
 
 
+def _click_add_to_prompt_in_modal(driver: Any) -> bool:
+    """Click the white 'Thêm vào câu lệnh' / 'Add to prompt' button inside Flow's frame picker modal."""
+    script = """
+        const isVis = el => {
+            if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .mat-mdc-dialog-container, .cdk-overlay-pane')).filter(isVis);
+        for (const dlg of dialogs) {
+            const btns = Array.from(dlg.querySelectorAll('button, [role="button"]')).filter(isVis);
+            const target = btns.find(b => {
+                const t = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')).replace(/\\s+/g, ' ').trim().toLowerCase();
+                return (
+                    t.includes('thêm vào câu lệnh') ||
+                    t.includes('add to prompt') ||
+                    t.includes('dùng làm khung') ||
+                    t.includes('use as frame')
+                );
+            });
+            if (target) {
+                target.scrollIntoView({block: 'center'});
+                target.click();
+                return true;
+            }
+        }
+        return false;
+    """
+    try:
+        return bool(driver.execute_script(script))
+    except Exception:
+        return False
+
+
+def _wait_modal_top_item_ready_and_select(driver: Any, timeout: float = 30.0) -> bool:
+    """Wait until the newest uploaded image in 'Chọn một hình ảnh khung' finishes loading and select it."""
+    script = """
+        const isVis = el => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const dialogs = Array.from(document.querySelectorAll('[role="dialog"], .mat-mdc-dialog-container, .cdk-overlay-pane')).filter(isVis);
+        for (const dlg of dialogs) {
+            const txt = (dlg.innerText || '').toLowerCase();
+            if (!txt.includes('chọn một hình ảnh khung') && !txt.includes('thêm vào câu lệnh') && !txt.includes('select a frame') && !txt.includes('add to prompt')) {
+                continue;
+            }
+            const rows = Array.from(dlg.querySelectorAll('[role="option"], [role="listitem"], li, button')).filter(el => {
+                if (!isVis(el)) return false;
+                if (el.closest('header, nav')) return false;
+                const im = el.querySelector('img');
+                return Boolean(im && isVis(im));
+            });
+            if (!rows.length) return 'waiting';
+            const first = rows[0];
+            const im = first.querySelector('img');
+            const rowText = (first.innerText || '').replace(/\\s+/g, ' ').trim();
+            const hasSpinner = Array.from(first.querySelectorAll('mat-spinner, mat-progress-spinner, [role="progressbar"]')).some(isVis);
+            if (!im || !im.complete || im.naturalWidth <= 0 || hasSpinner || /\\b\\d{1,3}\\s*%/.test(rowText)) {
+                return 'uploading';
+            }
+            const selected = first.getAttribute('aria-selected') === 'true' || first.classList.contains('selected') || first.classList.contains('active');
+            if (!selected) {
+                try { first.click(); } catch (e) {}
+            }
+            return 'ready';
+        }
+        return 'no_modal';
+    """
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    while time.monotonic() < deadline:
+        try:
+            st = str(driver.execute_script(script) or "no_modal")
+        except Exception:
+            return False
+        if st == "ready":
+            time.sleep(0.35)
+            return True
+        if st == "no_modal":
+            return False
+        time.sleep(0.5)
+    return False
+
+
+def _attach_via_frames_modal_once(
+    driver: Any,
+    img: Path,
+    baseline_count: int,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> bool:
+    """
+    Controlled single-upload fallback for mode='frames' ONLY when CDP dragEnter did not show a drop zone:
+    Open 'Bắt đầu' -> upload ONCE via intercepted file input -> wait for top item ready -> click 'Thêm vào câu lệnh'.
+    """
+    log_cb = log_cb or (lambda _m: None)
+    slot_clicked = _click_composer_image_slot(driver, "frames")
+    if not slot_clicked:
+        return False
+
+    time.sleep(0.5)
+    uploaded = False
+    _install_file_input_interceptor(driver)
+    try:
+        upload_clicked = _click_upload_option_in_overlay(driver)
+        if upload_clicked:
+            time.sleep(0.45)
+        file_el = _get_captured_file_input(driver)
+        if file_el is None:
+            inputs = _find_image_file_inputs(driver)
+            file_el = inputs[0] if inputs else None
+        if file_el is None:
+            return False
+        try:
+            file_el.send_keys(str(img))
+            uploaded = True
+        except Exception:
+            return False
+    finally:
+        _restore_file_input_interceptor(driver)
+
+    if not uploaded:
+        return False
+
+    if not _wait_modal_top_item_ready_and_select(driver, timeout=30.0):
+        # Modal may have auto-attached directly without waiting on the list
+        return _wait_flow_prompt_box_upload_complete(driver, baseline_count, timeout=15.0)
+
+    if _click_add_to_prompt_in_modal(driver):
+        log_cb(f"🖼 Đã xác nhận 'Thêm vào câu lệnh' cho ảnh: {img.name}")
+        return _wait_flow_prompt_box_upload_complete(driver, baseline_count, timeout=15.0)
+
+    return False
+
+
 def _attach_image_to_flow_composer(
     driver: Any,
     image_path: Path,
@@ -569,7 +864,14 @@ def _attach_image_to_flow_composer(
     mode: str = "frames",
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> bool:
-    """Robust 4-tier image attachment for Google Flow (supports 'Bắt đầu' frames slot & '+' image mode)."""
+    """
+    Single-upload image attachment for Google Flow (phoma workflow):
+      1. Primary (both 'image' & 'frames'): CDP Input.dispatchDragEvent directly onto flow-prompt-box.
+         If 'drop' was dispatched, ONLY wait up to 35s for upload completion — NEVER re-upload duplicates.
+      2. Controlled fallback ONLY when dragEnter did NOT produce flow-prompt-box-drop-zone (nothing uploaded):
+         - For mode='frames': open 'Bắt đầu' modal, upload ONCE, wait for item ready, click 'Thêm vào câu lệnh'.
+         - For mode='image' when CDP is unavailable: single HTML5 DataTransfer fallback.
+    """
     log_cb = log_cb or (lambda _m: None)
     img = Path(image_path).resolve()
     if not img.is_file():
@@ -578,77 +880,245 @@ def _attach_image_to_flow_composer(
     _clear_composer_attached_images(driver)
     baseline_count = _count_composer_attached_images(driver)
 
-    def _try_send_file_input(el: Any, label: str) -> bool:
-        try:
-            el.send_keys(str(img))
-        except Exception:
-            return False
-        if _wait_composer_image_attached(driver, baseline_count, timeout=8.0):
-            log_cb(f"🖼 Đã đính kèm ảnh ({label}): {img.name}")
+    status, dispatched = _drop_image_onto_flow_prompt_box(driver, img, log_cb=log_cb)
+    if dispatched:
+        ok = _wait_flow_prompt_box_upload_complete(driver, baseline_count, timeout=35.0)
+        if ok:
+            log_cb(f"🖼 Ảnh đã tải xong lên flow-prompt-box: {img.name}")
+        else:
+            log_cb(f"⚠ Đã thả ảnh '{img.name}' nhưng quá thời gian chờ hoàn tất tải lên (không gửi trùng).")
+        return ok
+
+    # Nothing was uploaded via CDP yet — use controlled single-upload fallback
+    if mode == "frames":
+        log_cb(f"ℹ Không thấy drop zone CDP ({status}) — thử đính kèm 1 lần qua khung 'Bắt đầu'...")
+        if _attach_via_frames_modal_once(driver, img, baseline_count, log_cb=log_cb):
             return True
+        _dismiss_flow_overlays(driver)
         return False
 
-    # Tier 1: Click exact composer slot ('Bắt đầu' for frames mode, '+' for image mode)
-    slot_clicked = _click_composer_image_slot(driver, mode)
-    if slot_clicked:
-        time.sleep(0.6)
-        for inp in _find_image_file_inputs(driver):
-            if _try_send_file_input(inp, f"slot:{slot_clicked}"):
+    if status == "no_cdp":
+        if _attach_via_datatransfer(driver, img):
+            if _wait_flow_prompt_box_upload_complete(driver, baseline_count, timeout=20.0):
+                log_cb(f"🖼 Đã đính kèm ảnh (DataTransfer): {img.name}")
                 return True
-
-    # Tier 2: Intercept dynamically created <input type="file"> without opening OS dialog
-    _install_file_input_interceptor(driver)
-    try:
-        # Case 2A: Click upload button inside the already-opened popover/dialog
-        upload_clicked = _click_upload_option_in_overlay(driver)
-        if upload_clicked:
-            time.sleep(0.45)
-            captured = _get_captured_file_input(driver)
-            if captured is not None and _try_send_file_input(captured, f"overlay:{upload_clicked}"):
-                return True
-            for inp in _find_image_file_inputs(driver):
-                if _try_send_file_input(inp, f"overlay_inp:{upload_clicked}"):
-                    return True
-
-        # Case 2B: Direct click on composer slot triggers file input immediately
-        _dismiss_flow_overlays(driver)
-        time.sleep(0.25)
-        direct_slot = _click_composer_image_slot(driver, mode)
-        if direct_slot:
-            time.sleep(0.5)
-            captured = _get_captured_file_input(driver)
-            if captured is not None and _try_send_file_input(captured, f"direct:{direct_slot}"):
-                return True
-            upload_clicked2 = _click_upload_option_in_overlay(driver)
-            if upload_clicked2:
-                time.sleep(0.45)
-                captured2 = _get_captured_file_input(driver)
-                if captured2 is not None and _try_send_file_input(captured2, f"direct_overlay:{upload_clicked2}"):
-                    return True
-                for inp in _find_image_file_inputs(driver):
-                    if _try_send_file_input(inp, f"direct_inp:{upload_clicked2}"):
-                        return True
-    finally:
-        _restore_file_input_interceptor(driver)
-        _dismiss_flow_overlays(driver)
-
-    # Tier 3: Existing helper fallback (pre-mounted input[type='file'])
-    if attach_flow_reference_image(driver, img, log_cb=log_cb):
-        _confirm_flow_image_crop_if_needed(driver)
-        if _count_composer_attached_images(driver) > baseline_count:
-            return True
-
-    # Tier 4: HTML5 DataTransfer paste & drop fallback
-    if _attach_via_datatransfer(driver, img):
-        if _wait_composer_image_attached(driver, baseline_count, timeout=6.0):
-            log_cb(f"🖼 Đã đính kèm ảnh (DataTransfer): {img.name}")
-            return True
+    else:
+        log_cb(f"⚠ Không tìm thấy vùng thả ảnh '{_FLOW_DROP_ZONE_SEL}' ({status}) cho chế độ {mode}.")
 
     return False
 
 
+def _is_flow_settings_panel_open(driver: Any) -> bool:
+    script = """
+        const isVis = el => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const phomaPanel = document.querySelector('flow-prompt-box-settings flow-toggles button[role="radio"]');
+        if (isVis(phomaPanel)) return true;
+        return Array.from(document.querySelectorAll('flow-prompt-box-settings, .settings-content')).some(isVis);
+    """
+    try:
+        if bool(driver.execute_script(script)):
+            return True
+    except Exception:
+        pass
+    return _is_settings_popover_open(driver)
+
+
+def _open_flow_settings_panel(driver: Any) -> bool:
+    if _is_flow_settings_panel_open(driver):
+        return True
+    open_js = """
+        const isVis = el => {
+            if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const btn = document.querySelector('flow-base-prompt-box button.settings-trigger-button');
+        if (isVis(btn)) {
+            btn.scrollIntoView({block: 'center'});
+            btn.click();
+            return true;
+        }
+        return false;
+    """
+    try:
+        if driver.execute_script(open_js):
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if _is_flow_settings_panel_open(driver):
+                    return True
+                time.sleep(0.2)
+    except Exception:
+        pass
+    return _open_settings_popover(driver)
+
+
+def _click_flow_toggle_option(
+    driver: Any,
+    group_labels: tuple[str, ...],
+    option_labels: tuple[str, ...],
+) -> str:
+    """Click toggle inside flow-prompt-box-settings flow-toggles button[role='radio'] and verify aria-checked='true'."""
+    script = """
+        const groupLabels = (arguments[0] || []).map(s => String(s || '').replace(/\\s+/g, ' ').trim().toLowerCase());
+        const optLabels = (arguments[1] || []).map(s => String(s || '').replace(/\\s+/g, ' ').trim().toLowerCase());
+        const norm = s => String(s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+        const isVis = el => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const toggles = Array.from(document.querySelectorAll('flow-prompt-box-settings flow-toggles')).filter(isVis);
+        const readBtns = (tg) => Array.from(tg.querySelectorAll('button[role="radio"]')).map(btn => ({
+            btn,
+            text: norm(btn.querySelector('.toggle-text')?.textContent || btn.textContent || ''),
+            checked: btn.getAttribute('aria-checked') === 'true',
+        }));
+        let targetGroup = toggles.find(tg => {
+            const aria = norm(tg.getAttribute('aria-label') || '');
+            const btns = readBtns(tg);
+            return groupLabels.some(g => g && aria.includes(g)) || btns.some(b => optLabels.includes(b.text));
+        });
+        if (!targetGroup) return '';
+        const btns = readBtns(targetGroup);
+        const match = btns.find(b => optLabels.includes(b.text));
+        if (!match) return '';
+        if (!match.checked) {
+            match.btn.click();
+            return 'clicked:' + match.text;
+        }
+        return 'already:' + match.text;
+    """
+    try:
+        res = str(driver.execute_script(script, list(group_labels), list(option_labels)) or "")
+    except Exception:
+        res = ""
+
+    if res.startswith("already:"):
+        return res.split(":", 1)[1]
+    if res.startswith("clicked:"):
+        picked = res.split(":", 1)[1]
+        verify_js = """
+            const optLabels = (arguments[0] || []).map(s => String(s || '').replace(/\\s+/g, ' ').trim().toLowerCase());
+            const norm = s => String(s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+            return Array.from(document.querySelectorAll('flow-prompt-box-settings flow-toggles button[role="radio"]')).some(btn => {
+                const txt = norm(btn.querySelector('.toggle-text')?.textContent || btn.textContent || '');
+                return optLabels.includes(txt) && btn.getAttribute('aria-checked') === 'true';
+            });
+        """
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                if driver.execute_script(verify_js, list(option_labels)):
+                    return picked
+            except Exception:
+                break
+            time.sleep(0.15)
+        return picked
+
+    # Fallback to legacy helper selectors
+    fallback = _click_settings_toggle(driver, group_labels, option_labels)
+    if fallback:
+        return fallback
+    return _click_exact_option(driver, option_labels)
+
+
+def _fill_flow_prosemirror_prompt(driver: Any, prompt_text: str) -> bool:
+    """Fill Flow's ProseMirror editor line-by-line using Shift+Enter so multiline prompts never submit early."""
+    text = str(prompt_text or "").strip()
+    if not text:
+        return False
+
+    find_js = """
+        const isVis = el => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const el = document.querySelector('flow-base-prompt-box flow-rich-text-editor .ProseMirror[contenteditable="true"]');
+        return isVis(el) ? el : null;
+    """
+    try:
+        editor = driver.execute_script(find_js)
+    except Exception:
+        editor = None
+
+    if editor is None:
+        return bool(fill_flow_prompt(driver, text))
+
+    try:
+        from selenium.webdriver.common.action_chains import ActionChains
+        from selenium.webdriver.common.keys import Keys
+
+        driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", editor)
+        editor.click()
+        time.sleep(0.1)
+
+        # Clear existing text inside ProseMirror
+        ActionChains(driver).key_down(Keys.CONTROL).send_keys("a").key_up(Keys.CONTROL).send_keys(Keys.BACKSPACE).perform()
+        time.sleep(0.1)
+
+        lines = re.split(r"\r?\n", text)
+        for idx, line in enumerate(lines):
+            if line:
+                ActionChains(driver).send_keys(line).perform()
+            if idx < len(lines) - 1:
+                ActionChains(driver).key_down(Keys.SHIFT).send_keys(Keys.ENTER).key_up(Keys.SHIFT).perform()
+
+        time.sleep(0.15)
+        actual = str(
+            driver.execute_script("return String(arguments[0].textContent || '').trim();", editor) or ""
+        ).strip()
+        first_line = next((ln.strip() for ln in lines if ln.strip()), "")
+        if actual and (not first_line or first_line[:24].lower() in actual.lower() or len(actual) >= min(10, len(first_line))):
+            return True
+    except Exception:
+        pass
+
+    return bool(fill_flow_prompt(driver, text))
+
+
+def _submit_flow_prompt_button(driver: Any, timeout: float = 15.0) -> bool:
+    """Wait up to timeout for flow-generate-icon-button button[type='submit'] to become enabled and click it."""
+    check_js = """
+        const btn = document.querySelector('flow-base-prompt-box flow-generate-icon-button button[type="submit"]');
+        if (!btn) return { state: 'missing' };
+        const r = btn.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return { state: 'hidden' };
+        const disabled = Boolean(btn.disabled || btn.getAttribute('aria-disabled') === 'true');
+        if (disabled) return { state: 'disabled' };
+        btn.scrollIntoView({block: 'center'});
+        btn.click();
+        return { state: 'clicked' };
+    """
+    deadline = time.monotonic() + max(0.5, float(timeout))
+    saw_btn = False
+    while time.monotonic() < deadline:
+        try:
+            res = driver.execute_script(check_js)
+        except Exception:
+            break
+        state = str((res or {}).get("state") or "missing") if isinstance(res, dict) else "missing"
+        if state == "clicked":
+            return True
+        if state == "disabled":
+            saw_btn = True
+            time.sleep(0.35)
+            continue
+        if state == "missing" and not saw_btn:
+            return bool(submit_flow_prompt(driver))
+        time.sleep(0.25)
+
+    if saw_btn:
+        return False
+    return bool(submit_flow_prompt(driver))
+
+
 def _select_flow_any_model(driver: Any, desired_model: str) -> str:
-    """Open model dropdown inside Flow's .settings-content and select best match for ANY model (Nano Banana / Imagen / Veo)."""
+    """Open model dropdown inside flow-prompt-box-settings (fallback .settings-content) and pick best match."""
     inspect_combo_js = """
         const isVis = (el) => {
             if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
@@ -664,8 +1134,10 @@ def _select_flow_any_model(driver: Any, desired_model: str) -> str:
                 return (el.innerText || '').replace(/\\s+/g, ' ').trim();
             }
         };
-        const root = Array.from(document.querySelectorAll('.settings-content')).find(isVis) || document;
-        let modelBtn = root.querySelector('button[aria-label="Chọn nhóm mô hình"], button[aria-label*="mô hình" i], button[aria-label*="model" i]');
+        const root = Array.from(document.querySelectorAll('flow-prompt-box-settings, .settings-content')).find(isVis) || document;
+        let modelBtn = root.querySelector(
+            'button[aria-label="Select model family"], button[aria-label="Chọn nhóm mô hình"], button[aria-label*="mô hình" i], button[aria-label*="model" i], flow-prompt-box-settings > button[aria-haspopup="menu"]'
+        );
         if (!isVis(modelBtn)) {
             const triggers = Array.from(root.querySelectorAll('button.mat-mdc-menu-trigger, button[aria-haspopup="menu"], [role="combobox"], button, [role="button"]'))
                 .filter(el => !el.closest('aside, nav') && isVis(el));
@@ -705,8 +1177,10 @@ def _select_flow_any_model(driver: Any, desired_model: str) -> str:
                 return (el.innerText || '').replace(/\\s+/g, ' ').trim();
             }
         };
-        const root = Array.from(document.querySelectorAll('.settings-content')).find(isVis) || document;
-        let modelBtn = root.querySelector('button[aria-label="Chọn nhóm mô hình"], button[aria-label*="mô hình" i], button[aria-label*="model" i]');
+        const root = Array.from(document.querySelectorAll('flow-prompt-box-settings, .settings-content')).find(isVis) || document;
+        let modelBtn = root.querySelector(
+            'button[aria-label="Select model family"], button[aria-label="Chọn nhóm mô hình"], button[aria-label*="mô hình" i], button[aria-label*="model" i], flow-prompt-box-settings > button[aria-haspopup="menu"]'
+        );
         if (!isVis(modelBtn)) {
             const triggers = Array.from(root.querySelectorAll('button.mat-mdc-menu-trigger, button[aria-haspopup="menu"], [role="combobox"], button, [role="button"]'))
                 .filter(el => !el.closest('aside, nav') && isVis(el));
@@ -732,7 +1206,14 @@ def _select_flow_any_model(driver: Any, desired_model: str) -> str:
 
     time.sleep(0.45)
 
+    menu_sel = (
+        '[role="menu"].flow-model-picker-panel button[role="menuitem"], '
+        '.cdk-overlay-container .mat-mdc-menu-panel button[role="menuitem"], '
+        '.cdk-overlay-container [role="menuitem"], '
+        '[role="option"], [role="listbox"] li, div[role="menu"] button'
+    )
     collect_opts_js = """
+        const sel = arguments[0];
         const stripIcons = (el) => {
             try {
                 const clone = el.cloneNode(true);
@@ -742,16 +1223,19 @@ def _select_flow_any_model(driver: Any, desired_model: str) -> str:
                 return (el.innerText || '').replace(/\\s+/g, ' ').trim();
             }
         };
-        const opts = Array.from(document.querySelectorAll(
-            '.cdk-overlay-container .mat-mdc-menu-panel button[role="menuitem"], .cdk-overlay-container [role="menuitem"], [role="option"], [role="listbox"] li, div[role="menu"] button'
-        )).filter(el => {
+        const phomaOpts = Array.from(document.querySelectorAll('[role="menu"].flow-model-picker-panel button[role="menuitem"]'))
+            .filter(el => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0 && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+            });
+        const opts = phomaOpts.length ? phomaOpts : Array.from(document.querySelectorAll(sel)).filter(el => {
             const r = el.getBoundingClientRect();
             return r.width > 0 && r.height > 0 && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
         });
         return opts.map((el, idx) => ({ idx: idx, text: stripIcons(el) }));
     """
     try:
-        opts = driver.execute_script(collect_opts_js) or []
+        opts = driver.execute_script(collect_opts_js, menu_sel) or []
     except Exception:
         opts = []
 
@@ -768,10 +1252,14 @@ def _select_flow_any_model(driver: Any, desired_model: str) -> str:
 
     if best_idx >= 0 and best_score >= 120:
         click_opt_js = """
-            const targetIdx = arguments[0];
-            const opts = Array.from(document.querySelectorAll(
-                '.cdk-overlay-container .mat-mdc-menu-panel button[role="menuitem"], .cdk-overlay-container [role="menuitem"], [role="option"], [role="listbox"] li, div[role="menu"] button'
-            )).filter(el => {
+            const sel = arguments[0];
+            const targetIdx = arguments[1];
+            const phomaOpts = Array.from(document.querySelectorAll('[role="menu"].flow-model-picker-panel button[role="menuitem"]'))
+                .filter(el => {
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0 && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+                });
+            const opts = phomaOpts.length ? phomaOpts : Array.from(document.querySelectorAll(sel)).filter(el => {
                 const r = el.getBoundingClientRect();
                 return r.width > 0 && r.height > 0 && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
             });
@@ -783,7 +1271,7 @@ def _select_flow_any_model(driver: Any, desired_model: str) -> str:
             return false;
         """
         try:
-            driver.execute_script(click_opt_js, best_idx)
+            driver.execute_script(click_opt_js, menu_sel, best_idx)
             time.sleep(0.35)
             return best_text
         except Exception:
@@ -793,7 +1281,7 @@ def _select_flow_any_model(driver: Any, desired_model: str) -> str:
 
 
 def _select_flow_aspect_ratio_dropdown(driver: Any, ratio: str) -> str:
-    """Handle aspect ratio when Flow renders it as a dropdown (e.g. '▭ 16:9 ▾') inside .settings-content."""
+    """Handle aspect ratio when Flow renders it as a dropdown (e.g. '▭ 16:9 ▾') inside settings panel."""
     open_js = """
         const ratio = String(arguments[0] || '16:9').trim();
         const isVis = el => {
@@ -801,7 +1289,7 @@ def _select_flow_aspect_ratio_dropdown(driver: Any, ratio: str) -> str:
             const r = el.getBoundingClientRect();
             return r.width > 0 && r.height > 0;
         };
-        const root = Array.from(document.querySelectorAll('.settings-content')).find(isVis) || document;
+        const root = Array.from(document.querySelectorAll('flow-prompt-box-settings, .settings-content')).find(isVis) || document;
         const triggers = Array.from(root.querySelectorAll('button, [role="combobox"], [role="button"]')).filter(isVis);
         const btn = triggers.find(b => {
             const t = (b.innerText || '').replace(/\\s+/g, ' ').trim();
@@ -844,15 +1332,17 @@ def _close_settings_popover(driver: Any) -> None:
                 }
             }
         """)
-        if _is_settings_popover_open(driver):
+        if _is_flow_settings_panel_open(driver):
             driver.execute_script("""
                 const isVis = (el) => {
                     if (!el || el.disabled) return false;
                     const r = el.getBoundingClientRect();
                     return r.width > 0 && r.height > 0;
                 };
+                const trig = document.querySelector('flow-base-prompt-box button.settings-trigger-button');
+                if (isVis(trig)) { trig.click(); return; }
                 const pill = Array.from(document.querySelectorAll('button, [role="button"]')).find(b => {
-                    if (b.closest('aside, nav, header, .settings-content') || !isVis(b)) return false;
+                    if (b.closest('aside, nav, header, .settings-content, flow-prompt-box-settings') || !isVis(b)) return false;
                     const t = (b.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
                     return /(video|hình ảnh|image|veo|imagen|nano|banana)/.test(t) && /(720p|1080p|giây|sec|\\bx[1-4]\\b|·)/.test(t);
                 });
@@ -875,21 +1365,19 @@ def _apply_flow_image_settings(
     log_cb = log_cb or (lambda _m: None)
     applied: dict[str, Any] = {}
 
-    if not _open_settings_popover(driver):
+    if not _open_flow_settings_panel(driver):
         log_cb("⚠ Không mở được bảng cài đặt composer Flow cho chế độ Hình ảnh.")
         return applied
 
     # 1. Tab: Hình ảnh
-    res = _click_settings_toggle(driver, ("chế độ", "mode"), ("hình ảnh", "image"))
-    if not res:
-        res = _click_exact_option(driver, ("hình ảnh", "image"))
+    res = _click_flow_toggle_option(driver, ("chế độ", "mode"), ("hình ảnh", "image"))
     if res:
         applied["type"] = res
         time.sleep(0.45)
 
     # 2. Tỷ lệ khung hình: 16:9 / 9:16 (flow-toggles or dropdown)
     ratio = str(aspect_ratio or "16:9").strip()
-    res_ar = _click_settings_toggle(driver, ("tỷ lệ khung hình", "aspect ratio"), (ratio,))
+    res_ar = _click_flow_toggle_option(driver, ("tỷ lệ khung hình", "aspect ratio"), (ratio,))
     if not res_ar:
         res_ar = _select_flow_aspect_ratio_dropdown(driver, ratio)
     if res_ar:
@@ -901,18 +1389,16 @@ def _apply_flow_image_settings(
         chosen_model = _select_flow_any_model(driver, image_model)
         if chosen_model:
             applied["model"] = chosen_model
-        if not _is_settings_popover_open(driver):
-            _open_settings_popover(driver)
+        if not _is_flow_settings_panel_open(driver):
+            _open_flow_settings_panel(driver)
 
     # 4. Độ phân giải ảnh: 2K / 1K
     img_res = str(image_resolution or "2K").strip().upper()
-    res_q = _click_settings_toggle(
+    res_q = _click_flow_toggle_option(
         driver,
         ("độ phân giải", "resolution", "kích thước", "size"),
         (img_res.lower(), img_res),
     )
-    if not res_q:
-        res_q = _click_exact_option(driver, (img_res.lower(), img_res))
     if res_q:
         applied["resolution"] = res_q
         time.sleep(0.2)
@@ -925,19 +1411,17 @@ def _apply_flow_image_settings(
         think_targets = ("thấp", "low")
     else:
         think_targets = ("cao", "high")
-    res_th = _click_settings_toggle(
+    res_th = _click_flow_toggle_option(
         driver,
         ("cấp độ tư duy", "tư duy", "thinking level", "thinking"),
         think_targets,
     )
-    if not res_th:
-        res_th = _click_exact_option(driver, think_targets)
     if res_th:
         applied["thinking"] = res_th
         time.sleep(0.2)
 
     # 6. Số lượng đầu ra: x1
-    res_cnt = _click_settings_toggle(
+    res_cnt = _click_flow_toggle_option(
         driver,
         ("số lượng kết quả đầu ra", "number of outputs", "outputs"),
         ("x1",),
@@ -949,6 +1433,34 @@ def _apply_flow_image_settings(
     _close_settings_popover(driver)
     log_cb(f"🎨 Đã áp dụng cấu hình ảnh Flow: {applied}")
     return applied
+
+
+def _browser_fetch_media_bytes(driver: Any, url: str) -> Optional[bytes]:
+    """Fetch media URL using browser session credentials (matching phoma's authenticated fetch fallback)."""
+    src = str(url or "").strip()
+    if not src:
+        return None
+    try:
+        b64_str = driver.execute_async_script("""
+            const url = arguments[0];
+            const done = arguments[arguments.length - 1];
+            fetch(url, { credentials: 'include' }).then(r => {
+                if (!r.ok) return '';
+                return r.blob().then(blob => new Promise(resolve => {
+                    const reader = new FileReader();
+                    reader.onloadend = () => resolve(String(reader.result || ''));
+                    reader.onerror = () => resolve('');
+                    reader.readAsDataURL(blob);
+                }));
+            }).then(res => done(res || '')).catch(() => done(''));
+        """, src)
+        if isinstance(b64_str, str) and "," in b64_str:
+            raw = base64.b64decode(b64_str.split(",", 1)[1])
+            if len(raw) > 2048:
+                return raw
+    except Exception:
+        pass
+    return None
 
 
 def _find_downloaded_image_file(download_dir: Path, before_files: set[Path]) -> Optional[Path]:
@@ -1098,23 +1610,9 @@ def _download_flow_generated_image(
             pass
 
     if img_src:
-        try:
-            b64_str = driver.execute_async_script("""
-                const url = arguments[0];
-                const done = arguments[arguments.length - 1];
-                fetch(url).then(r => r.blob()).then(blob => {
-                    const reader = new FileReader();
-                    reader.onloadend = () => done(String(reader.result || ''));
-                    reader.onerror = () => done('');
-                    reader.readAsDataURL(blob);
-                }).catch(() => done(''));
-            """, img_src)
-            if isinstance(b64_str, str) and "," in b64_str:
-                raw_bytes = base64.b64decode(b64_str.split(",", 1)[1])
-                if len(raw_bytes) > 2048:
-                    return _save_image_bytes_as_png(raw_bytes, dest)
-        except Exception:
-            pass
+        raw_bytes = _browser_fetch_media_bytes(driver, img_src)
+        if raw_bytes:
+            return _save_image_bytes_as_png(raw_bytes, dest)
 
     raise ProviderError("Không thể tải ảnh mới đã tạo từ Google Flow.")
 
@@ -1719,11 +2217,6 @@ class VeoFlowProvider(IProvider):
             ):
                 raise ProviderError("Không tìm thấy khung nhập prompt trên Google Flow.")
 
-            for base_v in snapshot_flow_videos(driver):
-                self._known_video_keys.update(_video_item_identifiers(base_v))
-
-            self._ensure_image_settings_applied(driver, aspect_ratio, force=was_on_dashboard, progress=progress)
-
             self._emit_progress(progress, 22, f"Đang tải ảnh gốc '{ref_path.name}' lên Google Flow ({self.image_model})...")
             attached = _attach_image_to_flow_composer(
                 driver,
@@ -1732,23 +2225,22 @@ class VeoFlowProvider(IProvider):
                 log_cb=lambda m: self._emit_progress(progress, 22, m),
             )
             if not attached:
-                self._ensure_image_settings_applied(driver, aspect_ratio, force=True, progress=progress)
-                attached = _attach_image_to_flow_composer(
-                    driver,
-                    ref_path,
-                    mode="image",
-                    log_cb=lambda m: self._emit_progress(progress, 22, m),
-                )
-            if not attached:
                 raise ProviderError(
                     f"Không thể đính kèm ảnh gốc '{ref_path.name}' lên Google Flow để tạo ảnh mới."
                 )
 
+            self._ensure_image_settings_applied(driver, aspect_ratio, force=was_on_dashboard, progress=progress)
+
+            # Snapshot ALL existing <main> items AFTER upload and IMMEDIATELY BEFORE submit
+            # so the uploaded reference thumbnail card is NEVER mistaken for the generated output.
+            for base_v in snapshot_flow_videos(driver):
+                self._known_video_keys.update(_video_item_identifiers(base_v))
+
             self._emit_progress(progress, 26, f"Đang gửi prompt tạo ảnh mới ({self.image_model} • {self.image_resolution})...")
-            if not fill_flow_prompt(driver, clean_prompt):
+            if not _fill_flow_prosemirror_prompt(driver, clean_prompt):
                 raise ProviderError("Không thể điền prompt tạo ảnh mới trên Google Flow.")
             time.sleep(0.35)
-            if not submit_flow_prompt(driver):
+            if not _submit_flow_prompt_button(driver, timeout=15.0):
                 raise ProviderError("Không bấm được nút Tạo ảnh trên Google Flow.")
             _wait_composer_cleared(driver, timeout=2.5)
 
@@ -1827,7 +2319,8 @@ class VeoFlowProvider(IProvider):
                 all_items = snapshot_flow_videos(driver)
                 new_images = [
                     it for it in all_items
-                    if (str(it.get("img_src") or "").strip() or it.get("kind") == "tile")
+                    if str(it.get("img_src") or it.get("src") or "").strip()
+                    and not bool(it.get("loading") or it.get("uploading"))
                     and not (self._known_video_keys & _video_item_identifiers(it))
                 ]
                 if new_images:
@@ -1954,23 +2447,20 @@ class VeoFlowProvider(IProvider):
                     log_cb=lambda m: self._emit_progress(progress, 22, m),
                 )
                 if not attached:
-                    self._ensure_settings_applied(driver, flow_settings, force=True, progress=progress)
-                    attached = _attach_image_to_flow_composer(
-                        driver,
-                        Path(image_path),
-                        mode="frames",
-                        log_cb=lambda m: self._emit_progress(progress, 22, m),
-                    )
-                if not attached:
                     raise ProviderError(
                         f"Không thể đính kèm ảnh thumbnail '{Path(image_path).name}' lên Google Flow."
                     )
 
+            # Snapshot ALL existing <main> items AFTER upload and IMMEDIATELY BEFORE submit
+            # so uploaded reference images are NEVER mistaken for generated video output.
+            for base_v in snapshot_flow_videos(driver):
+                self._known_video_keys.update(_video_item_identifiers(base_v))
+
             self._emit_progress(progress, 26, f"Đang gửi prompt lên Google Flow ({self._effective_model})...")
-            if not fill_flow_prompt(driver, prompt):
+            if not _fill_flow_prosemirror_prompt(driver, prompt):
                 raise ProviderError("Không thể điền prompt vào ô nhập Google Flow.")
             time.sleep(0.35)
-            if not submit_flow_prompt(driver):
+            if not _submit_flow_prompt_button(driver, timeout=15.0):
                 raise ProviderError("Không bấm được nút Tạo/Gửi prompt trên Google Flow.")
             composer_cleared = bool(_wait_composer_cleared(driver, timeout=2.5))
 
@@ -2115,15 +2605,31 @@ class VeoFlowProvider(IProvider):
                 dl_dir = Path(tempfile.mkdtemp(prefix="veo_playlist_dl_", dir=CACHE_DIR))
                 self._download_dir = dl_dir
 
-            raw_dl = download_flow_video_1080p(
-                driver,
-                target_video,
-                dl_dir,
-                target_resolution=self.resolution,
-                timeout=self.download_timeout,
-                cancel_check=cancelled,
-                log_cb=lambda m: self._emit_progress(progress, 90, m),
-            )
+            try:
+                raw_dl = download_flow_video_1080p(
+                    driver,
+                    target_video,
+                    dl_dir,
+                    target_resolution=self.resolution,
+                    timeout=self.download_timeout,
+                    cancel_check=cancelled,
+                    log_cb=lambda m: self._emit_progress(progress, 90, m),
+                )
+            except Exception as dl_exc:
+                # Fallback: browser-authenticated fetch (matching phoma's credentials:'include' pattern)
+                vid_url = str(
+                    target_video.get("resolved_src")
+                    or target_video.get("video_src")
+                    or target_video.get("src")
+                    or ""
+                ).strip()
+                raw_bytes = _browser_fetch_media_bytes(driver, vid_url) if vid_url.lower().startswith(("http://", "https://", "blob:")) else None
+                if raw_bytes:
+                    raw_dl = dl_dir / f"flow_fetch_{int(time.time() * 1000)}.mp4"
+                    raw_dl.write_bytes(raw_bytes)
+                    self._emit_progress(progress, 92, f"✔ Đã tải video qua phiên trình duyệt: {raw_dl.name}")
+                else:
+                    raise dl_exc
             if target_video.get("resolved_src"):
                 res_src = str(target_video["resolved_src"]).strip()
                 self._known_video_keys.add(res_src)
