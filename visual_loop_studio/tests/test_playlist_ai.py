@@ -821,8 +821,7 @@ class TestPlaylistAI(unittest.TestCase):
                 patch("playlist_ai.providers.veo_flow_provider.ensure_flow_project_workspace", return_value=True),
                 patch("playlist_ai.providers.veo_flow_provider._has_new_project_button", return_value=False),
                 patch("playlist_ai.providers.veo_flow_provider.apply_flow_settings", side_effect=fake_apply),
-                patch("playlist_ai.providers.veo_flow_provider.attach_flow_reference_image", return_value=True) as mock_attach,
-                patch("playlist_ai.providers.veo_flow_provider._confirm_flow_image_crop_if_needed", return_value=False),
+                patch("playlist_ai.providers.veo_flow_provider._attach_image_to_flow_composer", return_value=True) as mock_attach,
                 patch("playlist_ai.providers.veo_flow_provider.fill_flow_prompt", return_value=True),
                 patch("playlist_ai.providers.veo_flow_provider.submit_flow_prompt", return_value=True),
                 patch("playlist_ai.providers.veo_flow_provider._wait_composer_cleared", return_value=True),
@@ -851,7 +850,7 @@ class TestPlaylistAI(unittest.TestCase):
                 patch("playlist_ai.providers.veo_flow_provider._has_new_project_button", return_value=False),
                 patch("playlist_ai.providers.veo_flow_provider.ensure_flow_project_workspace", return_value=True),
                 patch("playlist_ai.providers.veo_flow_provider.apply_flow_settings", side_effect=fake_apply),
-                patch("playlist_ai.providers.veo_flow_provider.attach_flow_reference_image", return_value=True) as mock_attach_2,
+                patch("playlist_ai.providers.veo_flow_provider._attach_image_to_flow_composer", return_value=True) as mock_attach_2,
                 patch("playlist_ai.providers.veo_flow_provider.fill_flow_prompt", return_value=True),
                 patch("playlist_ai.providers.veo_flow_provider.submit_flow_prompt", return_value=True),
                 patch("playlist_ai.providers.veo_flow_provider._wait_composer_cleared", return_value=True),
@@ -1181,6 +1180,263 @@ class TestPlaylistAI(unittest.TestCase):
         self.assertEqual(res_bot["video_id"], "DeadVid0001")
         self.assertEqual(res_bot["selection"], "first")
         self.assertEqual(res_bot["selection_label"], "Kết quả tìm kiếm đầu tiên")
+
+    def test_attach_image_to_flow_composer_frames_interceptor_and_datatransfer(self):
+        from playlist_ai.providers.veo_flow_provider import _attach_image_to_flow_composer
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            img = Path(tmp_dir) / "thumb.png"
+            img.write_bytes(b"p" * 4096)
+
+            # 1. Frames mode: clicks 'Bắt đầu' slot, captures dynamic <input type='file'> via interceptor
+            mock_driver = MagicMock()
+            fake_input = MagicMock()
+            attached_state = {"count": 0}
+            mock_driver.execute_script.side_effect = lambda *_a, **_kw: None
+
+            with (
+                patch("playlist_ai.providers.veo_flow_provider._clear_composer_attached_images", return_value=0),
+                patch("playlist_ai.providers.veo_flow_provider._count_composer_attached_images", side_effect=lambda _d: attached_state["count"]),
+                patch("playlist_ai.providers.veo_flow_provider._click_composer_image_slot", return_value="bắt đầu") as mock_slot,
+                patch("playlist_ai.providers.veo_flow_provider._find_image_file_inputs", return_value=[]),
+                patch("playlist_ai.providers.veo_flow_provider._install_file_input_interceptor", return_value=True) as mock_install,
+                patch("playlist_ai.providers.veo_flow_provider._restore_file_input_interceptor") as mock_restore,
+                patch("playlist_ai.providers.veo_flow_provider._click_upload_option_in_overlay", return_value="tải hình ảnh lên"),
+                patch("playlist_ai.providers.veo_flow_provider._get_captured_file_input", return_value=fake_input),
+                patch("playlist_ai.providers.veo_flow_provider._wait_composer_image_attached", return_value=True),
+                patch("playlist_ai.providers.veo_flow_provider._dismiss_flow_overlays"),
+                patch("playlist_ai.providers.veo_flow_provider.time.sleep", return_value=None),
+            ):
+                ok = _attach_image_to_flow_composer(mock_driver, img, mode="frames")
+                self.assertTrue(ok)
+                mock_slot.assert_called_with(mock_driver, "frames")
+                mock_install.assert_called_once()
+                fake_input.send_keys.assert_called_once_with(str(img.resolve()))
+                mock_restore.assert_called_once()
+
+            # 2. Image mode: falls back to DataTransfer when no file input exists
+            with (
+                patch("playlist_ai.providers.veo_flow_provider._clear_composer_attached_images", return_value=0),
+                patch("playlist_ai.providers.veo_flow_provider._count_composer_attached_images", return_value=0),
+                patch("playlist_ai.providers.veo_flow_provider._click_composer_image_slot", return_value="+") as mock_slot2,
+                patch("playlist_ai.providers.veo_flow_provider._find_image_file_inputs", return_value=[]),
+                patch("playlist_ai.providers.veo_flow_provider._install_file_input_interceptor", return_value=True),
+                patch("playlist_ai.providers.veo_flow_provider._restore_file_input_interceptor"),
+                patch("playlist_ai.providers.veo_flow_provider._click_upload_option_in_overlay", return_value=""),
+                patch("playlist_ai.providers.veo_flow_provider._get_captured_file_input", return_value=None),
+                patch("playlist_ai.providers.veo_flow_provider._dismiss_flow_overlays"),
+                patch("playlist_ai.providers.veo_flow_provider.attach_flow_reference_image", return_value=False),
+                patch("playlist_ai.providers.veo_flow_provider._attach_via_datatransfer", return_value=True) as mock_dt,
+                patch("playlist_ai.providers.veo_flow_provider._wait_composer_image_attached", return_value=True),
+                patch("playlist_ai.providers.veo_flow_provider.time.sleep", return_value=None),
+            ):
+                ok2 = _attach_image_to_flow_composer(mock_driver, img, mode="image")
+                self.assertTrue(ok2)
+                mock_slot2.assert_called_with(mock_driver, "image")
+                mock_dt.assert_called_once()
+
+    def test_veo_flow_provider_redesign_image_nano_banana_3(self):
+        from auth.veo_flow_auth import VeoFlowAccountStore
+        from playlist_ai.providers.veo_flow_provider import (
+            DEFAULT_FLOW_IMAGE_REDESIGN_PROMPT,
+            VeoFlowProvider,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            store = VeoFlowAccountStore(root / "veo_accounts.json", profiles_dir=root / "profiles")
+            store.import_from_json('[{"name": "SID", "value": "abc", "domain": ".google.com"}]', default_name="Veo 1")
+            prov = VeoFlowProvider(
+                model="Veo 3.1 - Lite [Lower Priority]",
+                image_model="Nano Banana 3",
+                image_resolution="2K",
+                image_thinking="Cao",
+                store=store,
+            )
+
+            ref_img = root / "yt_ref.png"
+            ref_img.write_bytes(b"r" * 4096)
+            out_img = root / "output" / "Redesigned.png"
+
+            captured_cfg: dict = {}
+
+            def fake_img_settings(_drv, aspect_ratio, image_model, image_resolution, image_thinking, **_kw):
+                captured_cfg.update(
+                    aspect_ratio=aspect_ratio,
+                    image_model=image_model,
+                    image_resolution=image_resolution,
+                    image_thinking=image_thinking,
+                )
+                return {"model": image_model, "resolution": image_resolution, "thinking": image_thinking}
+
+            def fake_dl_img(_drv, _it, _dl_dir, dest, **_kw):
+                Path(dest).parent.mkdir(parents=True, exist_ok=True)
+                Path(dest).write_bytes(b"n" * 6000)
+                return Path(dest)
+
+            mock_driver = MagicMock()
+            new_card = {"index": 0, "kind": "tile", "key": "img_card_1", "img_src": "https://cdn/new_2k.png", "card_id": "card_img_1"}
+
+            with (
+                patch("playlist_ai.providers.veo_flow_provider.detect_veo_browser", return_value=("chrome", root / "chrome.exe")),
+                patch("playlist_ai.providers.veo_flow_provider.create_veo_flow_chrome_driver", return_value=mock_driver),
+                patch("playlist_ai.providers.veo_flow_provider.inject_veo_flow_cookies"),
+                patch("playlist_ai.providers.veo_flow_provider.wait_for_veo_flow_login", return_value=(True, "u@gmail.com", "OK")),
+                patch("playlist_ai.providers.veo_flow_provider.ensure_flow_project_workspace", return_value=True),
+                patch("playlist_ai.providers.veo_flow_provider._has_new_project_button", return_value=False),
+                patch("playlist_ai.providers.veo_flow_provider._apply_flow_image_settings", side_effect=fake_img_settings),
+                patch("playlist_ai.providers.veo_flow_provider._attach_image_to_flow_composer", return_value=True) as mock_attach,
+                patch("playlist_ai.providers.veo_flow_provider.fill_flow_prompt", return_value=True) as mock_fill,
+                patch("playlist_ai.providers.veo_flow_provider.submit_flow_prompt", return_value=True),
+                patch("playlist_ai.providers.veo_flow_provider._wait_composer_cleared", return_value=True),
+                patch("playlist_ai.providers.veo_flow_provider.check_flow_page_errors", return_value=("", "")),
+                patch("playlist_ai.providers.veo_flow_provider.count_flow_failed_cards", return_value=(0, "")),
+                patch("playlist_ai.providers.veo_flow_provider.snapshot_flow_videos", side_effect=[[], [], [new_card]]),
+                patch("playlist_ai.providers.veo_flow_provider._download_flow_generated_image", side_effect=fake_dl_img),
+                patch("playlist_ai.providers.veo_flow_provider._mark_video_card_downloaded") as mock_mark,
+                patch("playlist_ai.providers.veo_flow_provider.time.sleep", return_value=None),
+            ):
+                saved = prov.redesign_image(
+                    reference_image=ref_img,
+                    prompt=DEFAULT_FLOW_IMAGE_REDESIGN_PROMPT,
+                    width=1280,
+                    height=704,
+                    output_path=out_img,
+                )
+
+            self.assertEqual(saved.resolve(), out_img.resolve())
+            self.assertTrue(out_img.is_file())
+            self.assertEqual(
+                captured_cfg,
+                {
+                    "aspect_ratio": "16:9",
+                    "image_model": "Nano Banana 3",
+                    "image_resolution": "2K",
+                    "image_thinking": "Cao",
+                },
+            )
+            mock_attach.assert_called_once()
+            self.assertEqual(mock_attach.call_args.kwargs.get("mode"), "image")
+            mock_fill.assert_called_once_with(mock_driver, DEFAULT_FLOW_IMAGE_REDESIGN_PROMPT)
+            mock_mark.assert_called_once()
+            # Generated image card must be recorded in _known_video_keys so Stage 2 doesn't mistake it for a video!
+            self.assertIn("img_card_1", prov._known_video_keys)
+            self.assertIn("https://cdn/new_2k.png", prov._known_video_keys)
+            self.assertIn("card_img_1", prov._known_video_keys)
+            prov.close()
+
+    def test_batch_runner_two_stage_youtube_redesign_then_video_and_retry_skips_stage1(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            out_dir = tmp / "output"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            qm = JobQueueManager(state_file=tmp / "state.json")
+            track = TrackInfo(index=1, file_path=tmp / "song.mp3", title="Two Stage Song")
+            mapped = [MappedItem(index=1, track=track, raw_prompt="[YouTube Thumbnail Auto]", final_prompt="Master Video Prompt")]
+            qm.set_jobs_from_mapped_items(mapped, provider_key="flow", source_type="youtube")
+
+            mock_flow = MagicMock()
+            mock_flow.key = "flow"
+            mock_flow.display_name = "Google Flow"
+            thumb_out = out_dir / "Two Stage Song.png"
+
+            def fake_fetch(_title, output_path, **_kw):
+                Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+                Path(output_path).write_bytes(b"y" * 4096)
+                return Path(output_path)
+
+            def fake_redesign(reference_image, prompt, output_path, **_kw):
+                self.assertTrue(Path(reference_image).is_file())
+                self.assertEqual(prompt, "Redesign Prompt")
+                Path(output_path).write_bytes(b"r" * 6000)
+                return Path(output_path)
+
+            def fake_i2v(image_path, prompt, output_path, **_kw):
+                self.assertEqual(Path(image_path).resolve(), thumb_out.resolve())
+                self.assertEqual(prompt, "Master Video Prompt")
+                Path(output_path).write_bytes(b"v" * 20480)
+                return Path(output_path)
+
+            mock_flow.redesign_image.side_effect = fake_redesign
+            mock_flow.image_to_video.side_effect = fake_i2v
+
+            with patch("playlist_ai.core.job_queue.fetch_and_save_youtube_thumbnail", side_effect=fake_fetch):
+                runner = PlaylistBatchRunner(
+                    queue_manager=qm,
+                    providers={"flow": mock_flow},
+                    output_dir=out_dir,
+                    redesign_provider=mock_flow,
+                    redesign_prompt="Redesign Prompt",
+                )
+                runner.run()
+
+            job = qm.jobs[0]
+            self.assertEqual(job.status, "Hoàn thành")
+            self.assertEqual(Path(job.redesigned_image_path).resolve(), thumb_out.resolve())
+            mock_flow.redesign_image.assert_called_once()
+            mock_flow.image_to_video.assert_called_once()
+            # Shared provider should only be started/closed once
+            mock_flow.start_batch.assert_called_once()
+            mock_flow.close.assert_called_once()
+
+            # Retry job after redesigned_image_path exists -> skips Stage 1
+            mock_flow.reset_mock()
+            job.status = "Lỗi"
+            job.output_video_path = ""
+            runner2 = PlaylistBatchRunner(
+                queue_manager=qm,
+                providers={"flow": mock_flow},
+                output_dir=out_dir,
+                redesign_provider=mock_flow,
+                redesign_prompt="Redesign Prompt",
+            )
+            runner2.run()
+            self.assertEqual(job.status, "Hoàn thành")
+            mock_flow.redesign_image.assert_not_called()
+            mock_flow.image_to_video.assert_called_once()
+
+    def test_playlist_studio_ui_flow_image_redesign_defaults_and_persistence(self):
+        import os
+        from PySide6.QtWidgets import QApplication
+        from auth.veo_flow_auth import VeoFlowAccountStore
+        from models.settings_model import AppSettings
+        from playlist_ai.providers.veo_flow_provider import DEFAULT_FLOW_IMAGE_REDESIGN_PROMPT
+        from playlist_ai.ui.playlist_studio import PlaylistStudioPage
+
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        _app = QApplication.instance() or QApplication([])
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            store = VeoFlowAccountStore(root / "veo_accounts.json", profiles_dir=root / "profiles")
+            settings = AppSettings()
+            page = PlaylistStudioPage(settings=settings, flow_account_store=store)
+            try:
+                self.assertTrue(page.flow_redesign_check.isChecked())
+                self.assertFalse(page.flow_image_cfg_panel.isHidden())
+                self.assertEqual(page.flow_image_model_combo.currentText(), "Nano Banana 3")
+                self.assertEqual(page.flow_image_res_combo.currentData(), "2K")
+                self.assertEqual(page.flow_image_thinking_combo.currentData(), "Cao")
+                self.assertEqual(page.flow_image_prompt_edit.toPlainText().strip(), DEFAULT_FLOW_IMAGE_REDESIGN_PROMPT)
+
+                page.flow_image_model_combo.setCurrentText("Nano Banana Pro")
+                page.flow_image_res_combo.setCurrentIndex(page.flow_image_res_combo.findData("1K"))
+                page.flow_image_thinking_combo.setCurrentIndex(page.flow_image_thinking_combo.findData("Thấp"))
+                page.flow_image_prompt_edit.setPlainText("custom image prompt")
+
+                self.assertEqual(settings.playlist_flow_image_model, "Nano Banana Pro")
+                self.assertEqual(page.flow_provider.image_model, "Nano Banana Pro")
+                self.assertEqual(settings.playlist_flow_image_resolution, "1K")
+                self.assertEqual(page.flow_provider.image_resolution, "1K")
+                self.assertEqual(settings.playlist_flow_image_thinking, "Thấp")
+                self.assertEqual(page.flow_provider.image_thinking, "Thấp")
+                self.assertEqual(settings.playlist_flow_image_prompt, "custom image prompt")
+
+                page.flow_redesign_check.setChecked(False)
+                self.assertFalse(settings.playlist_flow_redesign_thumb)
+                self.assertTrue(page.flow_image_cfg_panel.isHidden())
+            finally:
+                page.shutdown()
 
 
 if __name__ == "__main__":

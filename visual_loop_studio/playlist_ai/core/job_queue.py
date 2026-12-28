@@ -100,6 +100,7 @@ class JobState:
     keep_thumbnail: bool = True
     source_type: str = "youtube"  # "youtube" | "manual"
     thumbnail_url: str = ""
+    redesigned_image_path: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -209,6 +210,8 @@ class PlaylistBatchRunner(QThread):
         conflict_mode: ConflictResolution = "suffix",
         ffmpeg_path: str = "ffmpeg",
         ffprobe_path: str = "ffprobe",
+        redesign_provider: Optional[IProvider] = None,
+        redesign_prompt: str = "",
     ):
         super().__init__()
         self.queue_manager = queue_manager
@@ -217,6 +220,8 @@ class PlaylistBatchRunner(QThread):
         self.conflict_mode = conflict_mode
         self.ffmpeg_path = ffmpeg_path or "ffmpeg"
         self.ffprobe_path = ffprobe_path or "ffprobe"
+        self.redesign_provider = redesign_provider
+        self.redesign_prompt = str(redesign_prompt or "").strip()
         self._paused = False
         self._stopped = False
         self._single_job_retry_id: Optional[str] = None
@@ -267,7 +272,13 @@ class PlaylistBatchRunner(QThread):
 
         # Ghi nhận mốc thời gian người dùng bắt đầu batch để loại trừ 100% video cũ
         batch_start_time = time.time()
-        for p in self.providers.values():
+        all_unique_providers: List[IProvider] = []
+        seen_prov_ids: set[int] = set()
+        for p in [*self.providers.values(), *([self.redesign_provider] if self.redesign_provider is not None else [])]:
+            if id(p) not in seen_prov_ids:
+                seen_prov_ids.add(id(p))
+                all_unique_providers.append(p)
+        for p in all_unique_providers:
             if hasattr(p, "start_batch"):
                 try:
                     p.start_batch(batch_start_time)
@@ -306,6 +317,15 @@ class PlaylistBatchRunner(QThread):
                         provider.start_job(job.id, job.final_prompt)
                     except Exception:
                         pass
+                if (
+                    self.redesign_provider is not None
+                    and self.redesign_provider is not provider
+                    and hasattr(self.redesign_provider, "start_job")
+                ):
+                    try:
+                        self.redesign_provider.start_job(job.id, self.redesign_prompt)
+                    except Exception:
+                        pass
 
                 self.log_signal.emit(f"🎬 [{idx}/{total}] Bắt đầu bài '{job.track_title}' ({provider.display_name})...")
 
@@ -323,46 +343,118 @@ class PlaylistBatchRunner(QThread):
                     completed += 1
                     continue
 
-                # Bước 1: Chuẩn bị ảnh nguồn / thumbnail
-                # Đích lưu thumbnail ứng với tên bài nhạc trong thư mục output
+                # Bước 1: Chuẩn bị ảnh nguồn / thumbnail (tùy chọn vẽ lại ảnh mới qua Google Flow)
                 thumb_dest = self.output_dir / f"{target_video_file.stem}.png"
                 img_path: Optional[Path] = None
+                use_redesign = (
+                    getattr(job, "source_type", "youtube") == "youtube"
+                    and self.redesign_provider is not None
+                    and hasattr(self.redesign_provider, "redesign_image")
+                )
 
                 cached_img = Path(job.cached_image_path) if job.cached_image_path else None
-                if cached_img and cached_img.is_file() and cached_img.stat().st_size > 2048:
+                saved_redesigned = Path(job.redesigned_image_path) if getattr(job, "redesigned_image_path", "") else None
+
+                if use_redesign and saved_redesigned and saved_redesigned.is_file() and saved_redesigned.stat().st_size > 2048:
+                    img_path = saved_redesigned
+                    self.log_signal.emit(f"🖼 [{idx}/{total}] Dùng lại ảnh mới đã tạo: {saved_redesigned.name}")
+                elif not use_redesign and cached_img and cached_img.is_file() and cached_img.stat().st_size > 2048:
                     img_path = cached_img
-                elif thumb_dest.is_file() and thumb_dest.stat().st_size > 2048:
+                elif not use_redesign and thumb_dest.is_file() and thumb_dest.stat().st_size > 2048:
                     img_path = thumb_dest
                     job.cached_image_path = str(thumb_dest)
                     self.queue_manager.save()
                     self.log_signal.emit(f"🖼 [{idx}/{total}] Đã có sẵn thumbnail: {thumb_dest.name}")
                 elif getattr(job, "source_type", "youtube") == "youtube":
-                    job.status = "Đang tải ảnh"
-                    self.queue_manager.save()
-                    self.job_status_changed.emit(job.to_dict())
-                    self.log_signal.emit(f"🔍 [{idx}/{total}] Đang tìm video và tải thumbnail YouTube cho bài '{job.track_title}'...")
-                    self.progress_signal.emit(10, f"[{idx}/{total}] Tìm YouTube: {job.track_title}")
+                    raw_yt_path: Optional[Path] = None
+                    if use_redesign:
+                        if cached_img and cached_img.is_file() and cached_img.stat().st_size > 2048:
+                            raw_yt_path = cached_img
+                            self.log_signal.emit(f"🖼 [{idx}/{total}] Dùng thumbnail gốc có sẵn để vẽ lại: {cached_img.name}")
+                        elif thumb_dest.is_file() and thumb_dest.stat().st_size > 2048:
+                            raw_yt_path = thumb_dest
+                            self.log_signal.emit(f"🖼 [{idx}/{total}] Dùng thumbnail gốc có sẵn để vẽ lại: {thumb_dest.name}")
 
-                    source_filename = Path(job.track_file).name if job.track_file else ""
-                    track_dur = float(getattr(job, "track_duration", 0.0) or 0.0)
-                    if track_dur <= 0 and job.track_file and Path(job.track_file).is_file():
-                        track_dur = extract_track_duration(Path(job.track_file), ffprobe_path=self.ffprobe_path)
-                        if track_dur > 0:
-                            job.track_duration = track_dur
-                            self.queue_manager.save()
-
-                    fetched = fetch_and_save_youtube_thumbnail(
-                        job.track_title,
-                        output_path=thumb_dest,
-                        source_title=source_filename,
-                        duration_seconds=track_dur if track_dur > 0 else None,
-                        log_cb=lambda m: self.log_signal.emit(f"   {m}"),
-                    )
-                    if fetched and fetched.is_file() and fetched.stat().st_size > 2048:
-                        img_path = fetched
-                        job.cached_image_path = str(fetched)
+                    if raw_yt_path is None:
+                        job.status = "Đang tải ảnh"
                         self.queue_manager.save()
-                        self.log_signal.emit(f"✔ [{idx}/{total}] Đã tải và lưu thumbnail YouTube: {thumb_dest.name}")
+                        self.job_status_changed.emit(job.to_dict())
+                        self.log_signal.emit(f"🔍 [{idx}/{total}] Đang tìm video và tải thumbnail YouTube cho bài '{job.track_title}'...")
+                        self.progress_signal.emit(10, f"[{idx}/{total}] Tìm YouTube: {job.track_title}")
+
+                        source_filename = Path(job.track_file).name if job.track_file else ""
+                        track_dur = float(getattr(job, "track_duration", 0.0) or 0.0)
+                        if track_dur <= 0 and job.track_file and Path(job.track_file).is_file():
+                            track_dur = extract_track_duration(Path(job.track_file), ffprobe_path=self.ffprobe_path)
+                            if track_dur > 0:
+                                job.track_duration = track_dur
+                                self.queue_manager.save()
+
+                        yt_dest = thumb_dest
+                        if use_redesign:
+                            raw_dir = CACHE_DIR / "playlist_yt_raw"
+                            raw_dir.mkdir(parents=True, exist_ok=True)
+                            yt_dest = raw_dir / f"{job.id}_yt_ref.png"
+
+                        fetched = fetch_and_save_youtube_thumbnail(
+                            job.track_title,
+                            output_path=yt_dest,
+                            source_title=source_filename,
+                            duration_seconds=track_dur if track_dur > 0 else None,
+                            log_cb=lambda m: self.log_signal.emit(f"   {m}"),
+                        )
+                        if fetched and fetched.is_file() and fetched.stat().st_size > 2048:
+                            raw_yt_path = fetched
+                            job.cached_image_path = str(fetched)
+                            self.queue_manager.save()
+                            self.log_signal.emit(f"✔ [{idx}/{total}] Đã tải thumbnail YouTube: {fetched.name}")
+
+                    if raw_yt_path is not None:
+                        if use_redesign and self.redesign_provider is not None:
+                            job.status = "Đang tạo ảnh mới"
+                            self.queue_manager.save()
+                            self.job_status_changed.emit(job.to_dict())
+                            self.log_signal.emit(f"🎨 [{idx}/{total}] Đang gửi thumbnail YouTube lên Google Flow để tạo ảnh mới...")
+                            try:
+                                redesigned = self.redesign_provider.redesign_image(
+                                    reference_image=raw_yt_path,
+                                    prompt=self.redesign_prompt,
+                                    width=job.width,
+                                    height=job.height,
+                                    output_path=thumb_dest,
+                                    progress=lambda p, m: self.progress_signal.emit(p, f"[{idx}/{total}] {m}"),
+                                    cancelled=lambda: self._stopped,
+                                )
+                                img_path = Path(redesigned)
+                                job.redesigned_image_path = str(img_path)
+                                job.cached_image_path = str(img_path)
+                                self.queue_manager.save()
+                                self.log_signal.emit(f"✔ [{idx}/{total}] Đã tạo ảnh mới (Flow): {thumb_dest.name}")
+                            except CookieExpiredError as e:
+                                job.status = "Tạm dừng"
+                                job.error_message = str(e)
+                                self.queue_manager.save()
+                                self.job_status_changed.emit(job.to_dict())
+                                self.log_signal.emit(f"⚠ Cookie/phiên Flow hết hạn: {e}")
+                                self.cookie_expired_signal.emit(str(e))
+                                self._paused = True
+                                while self._paused and not self._stopped:
+                                    time.sleep(1.0)
+                                if self._stopped:
+                                    break
+                                continue
+                            except Exception as e:
+                                job.status = "Lỗi"
+                                job.error_message = f"Lỗi tạo ảnh mới (Flow): {e}"
+                                self.queue_manager.save()
+                                self.job_status_changed.emit(job.to_dict())
+                                self.log_signal.emit(f"❌ [{idx}/{total}] {job.error_message}")
+                                failed += 1
+                                continue
+                        else:
+                            img_path = raw_yt_path
+                            if not use_redesign:
+                                self.log_signal.emit(f"✔ [{idx}/{total}] Đã tải và lưu thumbnail YouTube: {thumb_dest.name}")
                     else:
                         self.log_signal.emit(f"⚠ [{idx}/{total}] Không tìm thấy thumbnail YouTube cho '{job.track_title}', tạo ảnh nguồn thay thế...")
                         cache_dir = CACHE_DIR / "playlist_t2i"
@@ -504,8 +596,8 @@ class PlaylistBatchRunner(QThread):
                 pct = int((completed + failed) / total * 100)
                 self.progress_signal.emit(pct, f"Đã xử lý {completed}/{total} bài hát")
         finally:
-            # Đóng tài nguyên của các provider nếu có (ví dụ: Chrome Driver của MuseProvider)
-            for p in self.providers.values():
+            # Đóng tài nguyên của các provider nếu có (ví dụ: Chrome Driver của MuseProvider / VeoFlowProvider)
+            for p in all_unique_providers:
                 if hasattr(p, "close"):
                     try:
                         p.close()

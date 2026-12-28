@@ -83,6 +83,14 @@ class AppSettings:
     playlist_flow_account_id: str = ""
     playlist_flow_resolution: str = "1080p"
     playlist_flow_headless: bool = False
+    playlist_flow_redesign_thumb: bool = True
+    playlist_flow_image_model: str = "Nano Banana 3"
+    playlist_flow_image_resolution: str = "2K"
+    playlist_flow_image_thinking: str = "Cao"
+    playlist_flow_image_prompt: str = (
+        "giảm/tăng 5% màu nền và tăng 5% độ nét cho ảnh\n"
+        "thay background và font chữ phù hợp tạo ảnh chuyên nghiệp hơn"
+    )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

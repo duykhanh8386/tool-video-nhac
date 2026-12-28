@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import base64
+import mimetypes
 import re
 import shutil
 import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
+
+import requests
+from PySide6.QtGui import QImage
 
 from auth.local_generation import create_neutral_canvas_image
 from auth.veo_flow_auth import (
@@ -28,10 +33,19 @@ from auth.veo_flow_generation import (
     VeoPromptRejectedError,
     VeoQuotaExceededError,
     VeoSessionExpiredError,
+    _click_exact_option,
+    _click_menu_option,
+    _click_settings_toggle,
     _dismiss_flow_dialogs,
+    _dismiss_flow_overlays,
     _has_new_project_button,
+    _has_open_menu_overlay,
+    _is_settings_popover_open,
     _is_video_item_ready,
+    _locate_target_media_element,
+    _mark_video_card_downloaded,
     _normalize_media_url,
+    _open_settings_popover,
     _video_item_identifiers,
     _wait_composer_cleared,
     apply_flow_settings,
@@ -44,12 +58,27 @@ from auth.veo_flow_generation import (
     fill_flow_prompt,
     has_interactive_captcha_challenge,
     is_lower_priority_veo_model,
+    match_model_option_score,
     recover_flow_workspace_via_f5,
     snapshot_flow_videos,
     submit_flow_prompt,
 )
 from playlist_ai.providers.base import CookieExpiredError, IProvider, ProviderError
 from utils.paths import CACHE_DIR
+
+
+VEO_FLOW_IMAGE_MODELS: tuple[str, ...] = (
+    "Nano Banana 3",
+    "Nano Banana 2",
+    "Nano Banana Pro",
+    "Imagen 4",
+)
+VEO_FLOW_IMAGE_RESOLUTIONS: tuple[str, ...] = ("2K", "1K")
+VEO_FLOW_IMAGE_THINKING_LEVELS: tuple[str, ...] = ("Cao", "Trung bình", "Thấp")
+DEFAULT_FLOW_IMAGE_REDESIGN_PROMPT = (
+    "giảm/tăng 5% màu nền và tăng 5% độ nét cho ảnh\n"
+    "thay background và font chữ phù hợp tạo ảnh chuyên nghiệp hơn"
+)
 
 
 def _natural_account_key(account: VeoFlowAccount) -> list[int | str]:
@@ -113,14 +142,990 @@ def _confirm_flow_image_crop_if_needed(driver: Any) -> bool:
     return False
 
 
+def _clear_composer_attached_images(driver: Any) -> int:
+    """Remove stale attached images/chips strictly inside the composer box (never touching gallery/sidebar)."""
+    script = """
+        const isSidebar = el => !!el.closest('aside, nav, header, .settings-content');
+        const isVis = el => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const cands = Array.from(document.querySelectorAll('textarea, [contenteditable="true"][role="textbox"], [contenteditable="true"]'))
+            .filter(el => {
+                if (isSidebar(el) || !isVis(el)) return false;
+                const ph = ((el.getAttribute('placeholder') || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+                return !ph.includes('search') && !ph.includes('tìm kiếm');
+            });
+        const composer = cands[cands.length - 1];
+        if (!composer) return 0;
+        let container = composer.parentElement;
+        for (let d = 0; d < 6 && container && !['MAIN', 'BODY', 'HEADER', 'NAV', 'ASIDE'].includes(container.tagName); d++) {
+            const imgs = Array.from(container.querySelectorAll('img')).filter(im => isVis(im) && im.getBoundingClientRect().width >= 28);
+            const hasSlots = /bắt đầu|kết thúc|start|end/.test((container.innerText || '').toLowerCase());
+            if (imgs.length || hasSlots || container.tagName === 'FORM') break;
+            container = container.parentElement;
+        }
+        if (!container) return 0;
+        let removed = 0;
+        const removeBtns = Array.from(container.querySelectorAll('button, [role="button"]')).filter(b => {
+            if (isSidebar(b) || !isVis(b) || b.disabled) return false;
+            const txt = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).replace(/\\s+/g, ' ').trim().toLowerCase();
+            if (!/(close|remove|delete|clear|xóa|xoá|bỏ|gỡ)/.test(txt)) return false;
+            // Ensure button sits near an attached preview image/chip
+            let p = b.parentElement;
+            for (let i = 0; i < 4 && p && p !== container.parentElement; i++) {
+                if (p.querySelector('img')) return true;
+                p = p.parentElement;
+            }
+            return false;
+        });
+        for (const btn of removeBtns) {
+            try { btn.click(); removed++; } catch (e) {}
+        }
+        return removed;
+    """
+    try:
+        res = driver.execute_script(script)
+        count = int(res or 0)
+        if count > 0:
+            time.sleep(0.35)
+        return count
+    except Exception:
+        return 0
+
+
+def _count_composer_attached_images(driver: Any) -> int:
+    """Count visible attached reference images inside the composer area."""
+    script = """
+        const isSidebar = el => !!el.closest('aside, nav, header, .settings-content');
+        const isVis = el => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const cands = Array.from(document.querySelectorAll('textarea, [contenteditable="true"][role="textbox"], [contenteditable="true"]'))
+            .filter(el => {
+                if (isSidebar(el) || !isVis(el)) return false;
+                const ph = ((el.getAttribute('placeholder') || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+                return !ph.includes('search') && !ph.includes('tìm kiếm');
+            });
+        const composer = cands[cands.length - 1];
+        if (!composer) return 0;
+        let container = composer.parentElement;
+        for (let d = 0; d < 6 && container && !['MAIN', 'BODY', 'HEADER', 'NAV', 'ASIDE'].includes(container.tagName); d++) {
+            const imgs = Array.from(container.querySelectorAll('img')).filter(im => {
+                if (!isVis(im)) return false;
+                const r = im.getBoundingClientRect();
+                const alt = (im.getAttribute('alt') || '').toLowerCase();
+                return r.width >= 26 && r.height >= 26 && !alt.includes('avatar') && !alt.includes('profile');
+            });
+            const hasSlots = /bắt đầu|kết thúc|start|end/.test((container.innerText || '').toLowerCase());
+            if (imgs.length || hasSlots || container.tagName === 'FORM') {
+                return imgs.length;
+            }
+            container = container.parentElement;
+        }
+        return 0;
+    """
+    try:
+        res = driver.execute_script(script)
+        return max(0, int(res or 0))
+    except Exception:
+        return 0
+
+
+def _wait_composer_image_attached(driver: Any, baseline_count: int, timeout: float = 8.0) -> bool:
+    deadline = time.monotonic() + max(0.5, float(timeout))
+    while time.monotonic() < deadline:
+        _confirm_flow_image_crop_if_needed(driver)
+        if _count_composer_attached_images(driver) > baseline_count:
+            time.sleep(0.5)
+            return True
+        time.sleep(0.35)
+    return False
+
+
+def _find_image_file_inputs(driver: Any) -> list[Any]:
+    """Return all <input type='file'> elements that accept images (overlay/dialog prioritized)."""
+    try:
+        from selenium.webdriver.common.by import By
+
+        prioritized: list[Any] = []
+        seen_ids: set[str] = set()
+        for sel in (
+            ".cdk-overlay-container input[type='file']",
+            "[role='dialog'] input[type='file']",
+            "input[type='file']",
+        ):
+            for el in driver.find_elements(By.CSS_SELECTOR, sel):
+                eid = getattr(el, "id", None) or repr(el)
+                if eid in seen_ids:
+                    continue
+                seen_ids.add(eid)
+                try:
+                    accept = str(el.get_attribute("accept") or "").casefold()
+                except Exception:
+                    accept = ""
+                if accept and "image" not in accept and not any(
+                    ext in accept for ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", "*")
+                ):
+                    continue
+                prioritized.append(el)
+        return prioritized
+    except Exception:
+        return []
+
+
+def _install_file_input_interceptor(driver: Any) -> bool:
+    script = """
+        window.__vlsCapturedFileInput = null;
+        if (!window.__vlsOrigInputClick) {
+            window.__vlsOrigInputClick = HTMLInputElement.prototype.click;
+        }
+        HTMLInputElement.prototype.click = function() {
+            if (this && String(this.type || '').toLowerCase() === 'file') {
+                window.__vlsCapturedFileInput = this;
+                if (!this.isConnected && document.body) {
+                    this.style.display = 'none';
+                    document.body.appendChild(this);
+                }
+                return;
+            }
+            return window.__vlsOrigInputClick.apply(this, arguments);
+        };
+        return true;
+    """
+    try:
+        return bool(driver.execute_script(script))
+    except Exception:
+        return False
+
+
+def _restore_file_input_interceptor(driver: Any) -> None:
+    script = """
+        if (window.__vlsOrigInputClick) {
+            HTMLInputElement.prototype.click = window.__vlsOrigInputClick;
+        }
+    """
+    try:
+        driver.execute_script(script)
+    except Exception:
+        pass
+
+
+def _get_captured_file_input(driver: Any) -> Any:
+    try:
+        el = driver.execute_script("return window.__vlsCapturedFileInput || null;")
+        return el if el is not None and hasattr(el, "send_keys") else None
+    except Exception:
+        return None
+
+
+def _click_composer_image_slot(driver: Any, mode: str) -> str:
+    """Click 'Bắt đầu' (for video frames mode) or '+'/'Add' (for image redesign mode) in composer."""
+    script = """
+        const mode = String(arguments[0] || 'frames').toLowerCase();
+        const isSidebar = el => !!el.closest('aside, nav, header, .settings-content');
+        const isVis = el => {
+            if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const stripIcons = el => {
+            try {
+                const clone = el.cloneNode(true);
+                clone.querySelectorAll('mat-icon, .mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded, .google-symbols, svg').forEach(n => n.remove());
+                return (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+            } catch (e) {
+                return (el.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+            }
+        };
+        const iconText = el => Array.from(el.querySelectorAll('mat-icon, .mat-icon, .google-symbols'))
+            .map(n => (n.innerText || n.textContent || '').trim().toLowerCase())
+            .join(' ');
+        const fullLabel = el => {
+            const t = stripIcons(el);
+            const aria = (el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+            const title = (el.getAttribute('title') || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+            return { t, aria, title, icon: iconText(el), all: (t + ' ' + aria + ' ' + title).trim() };
+        };
+        const cands = Array.from(document.querySelectorAll('textarea, [contenteditable="true"][role="textbox"], [contenteditable="true"]'))
+            .filter(el => {
+                if (isSidebar(el) || !isVis(el)) return false;
+                const ph = ((el.getAttribute('placeholder') || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+                return !ph.includes('search') && !ph.includes('tìm kiếm');
+            });
+        const composer = cands[cands.length - 1];
+        const scopes = [];
+        if (composer) {
+            let p = composer.parentElement;
+            for (let d = 0; d < 6 && p && !['MAIN', 'BODY', 'HEADER', 'NAV', 'ASIDE'].includes(p.tagName); d++) {
+                scopes.push(p);
+                p = p.parentElement;
+            }
+        }
+        scopes.push(document.querySelector('main') || document.body);
+
+        for (const root of scopes) {
+            if (!root) continue;
+            const btns = Array.from(root.querySelectorAll('button, [role="button"], [tabindex="0"]')).filter(b => {
+                if (isSidebar(b) || !isVis(b) || b === composer) return false;
+                const r = b.getBoundingClientRect();
+                if (root === document.querySelector('main') || root === document.body) {
+                    if (r.top < (window.innerHeight || 800) * 0.45) return false;
+                }
+                return true;
+            });
+
+            if (mode === 'frames') {
+                const startBtn = btns.find(b => {
+                    const info = fullLabel(b);
+                    if (/kết thúc|\\bend\\b|last frame/.test(info.all)) return false;
+                    return (
+                        info.t === 'bắt đầu' ||
+                        info.t === 'start' ||
+                        info.t === 'first frame' ||
+                        info.t === 'khung hình đầu' ||
+                        info.all.includes('khung hình bắt đầu') ||
+                        info.all.includes('starting frame') ||
+                        info.all.includes('first frame') ||
+                        /^bắt đầu\\b/.test(info.all) ||
+                        /^start\\b/.test(info.all)
+                    );
+                });
+                if (startBtn) {
+                    startBtn.scrollIntoView({block: 'center'});
+                    startBtn.click();
+                    return fullLabel(startBtn).t || 'bắt đầu';
+                }
+            } else {
+                const rejected = /\\b(settings|tune|cài đặt|mute|volume|sound|âm thanh|mic|voice|send|submit|gửi|arrow_forward|video|hình ảnh|720p|1080p|giây|sec|banana|veo|imagen)\\b/;
+                const addBtn = btns.find(b => {
+                    const info = fullLabel(b);
+                    if (rejected.test(info.all) || /\\bx[1-4]\\b/.test(info.t)) return false;
+                    return (
+                        info.t === '+' ||
+                        info.t === 'thêm' ||
+                        info.t === 'add' ||
+                        info.all.includes('thêm hình ảnh') ||
+                        info.all.includes('add image') ||
+                        info.all.includes('upload') ||
+                        info.all.includes('tải lên') ||
+                        info.all.includes('thêm nội dung') ||
+                        info.all.includes('add media') ||
+                        info.icon.includes('add_photo_alternate') ||
+                        info.icon.includes('upload') ||
+                        info.icon === 'add' ||
+                        info.icon === 'add_circle'
+                    );
+                });
+                if (addBtn) {
+                    addBtn.scrollIntoView({block: 'center'});
+                    addBtn.click();
+                    return fullLabel(addBtn).t || fullLabel(addBtn).icon || 'add';
+                }
+            }
+        }
+        return '';
+    """
+    try:
+        return str(driver.execute_script(script, mode) or "")
+    except Exception:
+        return ""
+
+
+def _click_upload_option_in_overlay(driver: Any) -> str:
+    """Click 'Tải hình ảnh lên' / 'Upload image' inside an open Flow popover/dialog."""
+    script = """
+        const isVis = el => {
+            if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const cleanText = el => {
+            try {
+                const clone = el.cloneNode(true);
+                clone.querySelectorAll('mat-icon, .mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded, .google-symbols, svg').forEach(n => n.remove());
+                return (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+            } catch (e) {
+                return (el.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+            }
+        };
+        const iconText = el => Array.from(el.querySelectorAll('mat-icon, .mat-icon, .google-symbols'))
+            .map(n => (n.innerText || n.textContent || '').trim().toLowerCase())
+            .join(' ');
+        const roots = Array.from(document.querySelectorAll('.cdk-overlay-container, [role="dialog"], .mat-mdc-dialog-container, [role="menu"]')).filter(isVis);
+        const candidates = [];
+        for (const root of roots) {
+            candidates.push(...Array.from(root.querySelectorAll('button, [role="menuitem"], [role="button"], label')).filter(isVis));
+        }
+        const phrases = [
+            'tải hình ảnh lên',
+            'tải ảnh lên',
+            'tải lên từ thiết bị',
+            'tải tệp lên',
+            'tải lên',
+            'upload image',
+            'upload from device',
+            'upload from computer',
+            'upload media',
+            'upload'
+        ];
+        for (const ph of phrases) {
+            const found = candidates.find(el => {
+                const t = cleanText(el);
+                const aria = (el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                return t === ph || aria === ph || t.includes(ph) || aria.includes(ph);
+            });
+            if (found) {
+                found.scrollIntoView({block: 'center'});
+                found.click();
+                return cleanText(found) || ph;
+            }
+        }
+        const byIcon = candidates.find(el => {
+            const ic = iconText(el);
+            return ic.includes('cloud_upload') || ic.includes('add_photo_alternate') || ic.includes('upload');
+        });
+        if (byIcon) {
+            byIcon.scrollIntoView({block: 'center'});
+            byIcon.click();
+            return cleanText(byIcon) || 'upload_icon';
+        }
+        return '';
+    """
+    try:
+        return str(driver.execute_script(script) or "")
+    except Exception:
+        return ""
+
+
+def _attach_via_datatransfer(driver: Any, image_path: Path) -> bool:
+    """Fallback HTML5 DataTransfer paste & drop onto composer / drop zone."""
+    try:
+        raw = image_path.read_bytes()
+        b64 = base64.b64encode(raw).decode("ascii")
+        mime = mimetypes.guess_type(str(image_path))[0] or "image/png"
+    except Exception:
+        return False
+
+    script = """
+        const b64 = arguments[0];
+        const filename = arguments[1];
+        const mime = arguments[2];
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const file = new File([bytes], filename, { type: mime });
+        const dt = new DataTransfer();
+        dt.items.add(file);
+
+        const isSidebar = el => !!el.closest('aside, nav, header, .settings-content');
+        const isVis = el => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const cands = Array.from(document.querySelectorAll('textarea, [contenteditable="true"][role="textbox"], [contenteditable="true"]'))
+            .filter(el => !isSidebar(el) && isVis(el));
+        const composer = cands[cands.length - 1];
+        if (composer) {
+            try {
+                composer.focus();
+                composer.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+            } catch (e) {}
+        }
+        const targets = [];
+        const startBtn = Array.from(document.querySelectorAll('button, [role="button"]')).find(b => {
+            if (isSidebar(b) || !isVis(b)) return false;
+            const t = (b.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+            return t === 'bắt đầu' || t === 'start' || t === 'first frame';
+        });
+        if (startBtn) targets.push(startBtn);
+        if (composer && composer.parentElement) targets.push(composer.parentElement);
+        const mainEl = document.querySelector('main');
+        if (mainEl) targets.push(mainEl);
+
+        for (const t of targets) {
+            for (const evType of ['dragenter', 'dragover', 'drop']) {
+                try {
+                    t.dispatchEvent(new DragEvent(evType, { bubbles: true, cancelable: true, dataTransfer: dt }));
+                } catch (e) {}
+            }
+        }
+        return targets.length > 0 || Boolean(composer);
+    """
+    try:
+        return bool(driver.execute_script(script, b64, image_path.name, mime))
+    except Exception:
+        return False
+
+
+def _attach_image_to_flow_composer(
+    driver: Any,
+    image_path: Path,
+    *,
+    mode: str = "frames",
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> bool:
+    """Robust 4-tier image attachment for Google Flow (supports 'Bắt đầu' frames slot & '+' image mode)."""
+    log_cb = log_cb or (lambda _m: None)
+    img = Path(image_path).resolve()
+    if not img.is_file():
+        return False
+
+    _clear_composer_attached_images(driver)
+    baseline_count = _count_composer_attached_images(driver)
+
+    def _try_send_file_input(el: Any, label: str) -> bool:
+        try:
+            el.send_keys(str(img))
+        except Exception:
+            return False
+        if _wait_composer_image_attached(driver, baseline_count, timeout=8.0):
+            log_cb(f"🖼 Đã đính kèm ảnh ({label}): {img.name}")
+            return True
+        return False
+
+    # Tier 1: Click exact composer slot ('Bắt đầu' for frames mode, '+' for image mode)
+    slot_clicked = _click_composer_image_slot(driver, mode)
+    if slot_clicked:
+        time.sleep(0.6)
+        for inp in _find_image_file_inputs(driver):
+            if _try_send_file_input(inp, f"slot:{slot_clicked}"):
+                return True
+
+    # Tier 2: Intercept dynamically created <input type="file"> without opening OS dialog
+    _install_file_input_interceptor(driver)
+    try:
+        # Case 2A: Click upload button inside the already-opened popover/dialog
+        upload_clicked = _click_upload_option_in_overlay(driver)
+        if upload_clicked:
+            time.sleep(0.45)
+            captured = _get_captured_file_input(driver)
+            if captured is not None and _try_send_file_input(captured, f"overlay:{upload_clicked}"):
+                return True
+            for inp in _find_image_file_inputs(driver):
+                if _try_send_file_input(inp, f"overlay_inp:{upload_clicked}"):
+                    return True
+
+        # Case 2B: Direct click on composer slot triggers file input immediately
+        _dismiss_flow_overlays(driver)
+        time.sleep(0.25)
+        direct_slot = _click_composer_image_slot(driver, mode)
+        if direct_slot:
+            time.sleep(0.5)
+            captured = _get_captured_file_input(driver)
+            if captured is not None and _try_send_file_input(captured, f"direct:{direct_slot}"):
+                return True
+            upload_clicked2 = _click_upload_option_in_overlay(driver)
+            if upload_clicked2:
+                time.sleep(0.45)
+                captured2 = _get_captured_file_input(driver)
+                if captured2 is not None and _try_send_file_input(captured2, f"direct_overlay:{upload_clicked2}"):
+                    return True
+                for inp in _find_image_file_inputs(driver):
+                    if _try_send_file_input(inp, f"direct_inp:{upload_clicked2}"):
+                        return True
+    finally:
+        _restore_file_input_interceptor(driver)
+        _dismiss_flow_overlays(driver)
+
+    # Tier 3: Existing helper fallback (pre-mounted input[type='file'])
+    if attach_flow_reference_image(driver, img, log_cb=log_cb):
+        _confirm_flow_image_crop_if_needed(driver)
+        if _count_composer_attached_images(driver) > baseline_count:
+            return True
+
+    # Tier 4: HTML5 DataTransfer paste & drop fallback
+    if _attach_via_datatransfer(driver, img):
+        if _wait_composer_image_attached(driver, baseline_count, timeout=6.0):
+            log_cb(f"🖼 Đã đính kèm ảnh (DataTransfer): {img.name}")
+            return True
+
+    return False
+
+
+def _select_flow_any_model(driver: Any, desired_model: str) -> str:
+    """Open model dropdown inside Flow's .settings-content and select best match for ANY model (Nano Banana / Imagen / Veo)."""
+    inspect_combo_js = """
+        const isVis = (el) => {
+            if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const stripIcons = (el) => {
+            try {
+                const clone = el.cloneNode(true);
+                clone.querySelectorAll('mat-icon, .mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded, .google-symbols, svg').forEach(n => n.remove());
+                return (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim();
+            } catch (e) {
+                return (el.innerText || '').replace(/\\s+/g, ' ').trim();
+            }
+        };
+        const root = Array.from(document.querySelectorAll('.settings-content')).find(isVis) || document;
+        let modelBtn = root.querySelector('button[aria-label="Chọn nhóm mô hình"], button[aria-label*="mô hình" i], button[aria-label*="model" i]');
+        if (!isVis(modelBtn)) {
+            const triggers = Array.from(root.querySelectorAll('button.mat-mdc-menu-trigger, button[aria-haspopup="menu"], [role="combobox"], button, [role="button"]'))
+                .filter(el => !el.closest('aside, nav') && isVis(el));
+            modelBtn = triggers.find(el => {
+                if (el.querySelector('.model-select-trigger-content')) return true;
+                const txt = stripIcons(el).toLowerCase();
+                return (
+                    (txt.includes('banana') || txt.includes('imagen') || txt.includes('veo ') || txt.includes('nano')) &&
+                    !txt.includes('giây') && !/\\bx[1-4]\\b/.test(txt) && !/16:9|9:16|1:1/.test(txt)
+                );
+            }) || null;
+        }
+        if (!modelBtn) return '';
+        const span = modelBtn.querySelector('.model-select-trigger-content');
+        return stripIcons(span || modelBtn);
+    """
+    try:
+        current_label = str(driver.execute_script(inspect_combo_js) or "")
+    except Exception:
+        return ""
+
+    if current_label and match_model_option_score(current_label, desired_model) >= 950:
+        return current_label
+
+    open_combo_js = """
+        const isVis = (el) => {
+            if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const stripIcons = (el) => {
+            try {
+                const clone = el.cloneNode(true);
+                clone.querySelectorAll('mat-icon, .mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded, .google-symbols, svg').forEach(n => n.remove());
+                return (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim();
+            } catch (e) {
+                return (el.innerText || '').replace(/\\s+/g, ' ').trim();
+            }
+        };
+        const root = Array.from(document.querySelectorAll('.settings-content')).find(isVis) || document;
+        let modelBtn = root.querySelector('button[aria-label="Chọn nhóm mô hình"], button[aria-label*="mô hình" i], button[aria-label*="model" i]');
+        if (!isVis(modelBtn)) {
+            const triggers = Array.from(root.querySelectorAll('button.mat-mdc-menu-trigger, button[aria-haspopup="menu"], [role="combobox"], button, [role="button"]'))
+                .filter(el => !el.closest('aside, nav') && isVis(el));
+            modelBtn = triggers.find(el => {
+                if (el.querySelector('.model-select-trigger-content')) return true;
+                const txt = stripIcons(el).toLowerCase();
+                return (
+                    (txt.includes('banana') || txt.includes('imagen') || txt.includes('veo ') || txt.includes('nano')) &&
+                    !txt.includes('giây') && !/\\bx[1-4]\\b/.test(txt) && !/16:9|9:16|1:1/.test(txt)
+                );
+            }) || null;
+        }
+        if (!modelBtn) return false;
+        modelBtn.scrollIntoView({block: 'center'});
+        modelBtn.click();
+        return true;
+    """
+    try:
+        if not driver.execute_script(open_combo_js):
+            return current_label
+    except Exception:
+        return current_label
+
+    time.sleep(0.45)
+
+    collect_opts_js = """
+        const stripIcons = (el) => {
+            try {
+                const clone = el.cloneNode(true);
+                clone.querySelectorAll('mat-icon, .mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded, .google-symbols, svg').forEach(n => n.remove());
+                return (clone.innerText || clone.textContent || '').replace(/\\s+/g, ' ').trim();
+            } catch (e) {
+                return (el.innerText || '').replace(/\\s+/g, ' ').trim();
+            }
+        };
+        const opts = Array.from(document.querySelectorAll(
+            '.cdk-overlay-container .mat-mdc-menu-panel button[role="menuitem"], .cdk-overlay-container [role="menuitem"], [role="option"], [role="listbox"] li, div[role="menu"] button'
+        )).filter(el => {
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+        });
+        return opts.map((el, idx) => ({ idx: idx, text: stripIcons(el) }));
+    """
+    try:
+        opts = driver.execute_script(collect_opts_js) or []
+    except Exception:
+        opts = []
+
+    best_idx = -1
+    best_score = 0
+    best_text = ""
+    for opt in opts:
+        txt = str(opt.get("text") or "")
+        sc = match_model_option_score(txt, desired_model)
+        if sc > best_score:
+            best_score = sc
+            best_idx = int(opt.get("idx", -1))
+            best_text = txt
+
+    if best_idx >= 0 and best_score >= 120:
+        click_opt_js = """
+            const targetIdx = arguments[0];
+            const opts = Array.from(document.querySelectorAll(
+                '.cdk-overlay-container .mat-mdc-menu-panel button[role="menuitem"], .cdk-overlay-container [role="menuitem"], [role="option"], [role="listbox"] li, div[role="menu"] button'
+            )).filter(el => {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0 && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+            });
+            if (opts[targetIdx]) {
+                opts[targetIdx].scrollIntoView({block: 'center'});
+                opts[targetIdx].click();
+                return true;
+            }
+            return false;
+        """
+        try:
+            driver.execute_script(click_opt_js, best_idx)
+            time.sleep(0.35)
+            return best_text
+        except Exception:
+            pass
+
+    return current_label
+
+
+def _select_flow_aspect_ratio_dropdown(driver: Any, ratio: str) -> str:
+    """Handle aspect ratio when Flow renders it as a dropdown (e.g. '▭ 16:9 ▾') inside .settings-content."""
+    open_js = """
+        const ratio = String(arguments[0] || '16:9').trim();
+        const isVis = el => {
+            if (!el || el.disabled) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const root = Array.from(document.querySelectorAll('.settings-content')).find(isVis) || document;
+        const triggers = Array.from(root.querySelectorAll('button, [role="combobox"], [role="button"]')).filter(isVis);
+        const btn = triggers.find(b => {
+            const t = (b.innerText || '').replace(/\\s+/g, ' ').trim();
+            return /(16:9|9:16|1:1|4:3|3:4)/.test(t) && !/banana|veo|imagen/i.test(t);
+        });
+        if (!btn) return '';
+        const cur = (btn.innerText || '').replace(/\\s+/g, ' ').trim();
+        if (cur.includes(ratio)) return 'already:' + ratio;
+        btn.scrollIntoView({block: 'center'});
+        btn.click();
+        return 'opened';
+    """
+    try:
+        state = str(driver.execute_script(open_js, ratio) or "")
+    except Exception:
+        return ""
+    if state.startswith("already:"):
+        return ratio
+    if state == "opened":
+        time.sleep(0.35)
+        picked, _ = _click_menu_option(driver, (ratio,))
+        if not picked:
+            picked = _click_exact_option(driver, (ratio,))
+        return picked or ratio
+    return ""
+
+
+def _close_settings_popover(driver: Any) -> None:
+    try:
+        driver.execute_script("""
+            const backdrop = document.querySelector('.cdk-overlay-backdrop.cdk-overlay-backdrop-showing');
+            if (backdrop) {
+                backdrop.click();
+            } else {
+                const ta = Array.from(document.querySelectorAll('textarea, [contenteditable="true"][role="textbox"], [contenteditable="true"]'))
+                    .find(el => !el.closest('aside, nav, header') && el.getBoundingClientRect().width > 60);
+                if (ta) {
+                    ta.click();
+                    ta.focus();
+                }
+            }
+        """)
+        if _is_settings_popover_open(driver):
+            driver.execute_script("""
+                const isVis = (el) => {
+                    if (!el || el.disabled) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+                const pill = Array.from(document.querySelectorAll('button, [role="button"]')).find(b => {
+                    if (b.closest('aside, nav, header, .settings-content') || !isVis(b)) return false;
+                    const t = (b.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                    return /(video|hình ảnh|image|veo|imagen|nano|banana)/.test(t) && /(720p|1080p|giây|sec|\\bx[1-4]\\b|·)/.test(t);
+                });
+                if (pill) pill.click();
+            """)
+    except Exception:
+        pass
+    time.sleep(0.25)
+
+
+def _apply_flow_image_settings(
+    driver: Any,
+    aspect_ratio: str = "16:9",
+    image_model: str = "Nano Banana 3",
+    image_resolution: str = "2K",
+    image_thinking: str = "Cao",
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> dict[str, Any]:
+    """Configure Flow popover for Image generation (Hình ảnh -> 16:9 -> Nano Banana 3 -> 2K -> Cao -> x1)."""
+    log_cb = log_cb or (lambda _m: None)
+    applied: dict[str, Any] = {}
+
+    if not _open_settings_popover(driver):
+        log_cb("⚠ Không mở được bảng cài đặt composer Flow cho chế độ Hình ảnh.")
+        return applied
+
+    # 1. Tab: Hình ảnh
+    res = _click_settings_toggle(driver, ("chế độ", "mode"), ("hình ảnh", "image"))
+    if not res:
+        res = _click_exact_option(driver, ("hình ảnh", "image"))
+    if res:
+        applied["type"] = res
+        time.sleep(0.45)
+
+    # 2. Tỷ lệ khung hình: 16:9 / 9:16 (flow-toggles or dropdown)
+    ratio = str(aspect_ratio or "16:9").strip()
+    res_ar = _click_settings_toggle(driver, ("tỷ lệ khung hình", "aspect ratio"), (ratio,))
+    if not res_ar:
+        res_ar = _select_flow_aspect_ratio_dropdown(driver, ratio)
+    if res_ar:
+        applied["aspect_ratio"] = res_ar
+        time.sleep(0.25)
+
+    # 3. Model ảnh: Nano Banana 3 (or user choice)
+    if image_model:
+        chosen_model = _select_flow_any_model(driver, image_model)
+        if chosen_model:
+            applied["model"] = chosen_model
+        if not _is_settings_popover_open(driver):
+            _open_settings_popover(driver)
+
+    # 4. Độ phân giải ảnh: 2K / 1K
+    img_res = str(image_resolution or "2K").strip().upper()
+    res_q = _click_settings_toggle(
+        driver,
+        ("độ phân giải", "resolution", "kích thước", "size"),
+        (img_res.lower(), img_res),
+    )
+    if not res_q:
+        res_q = _click_exact_option(driver, (img_res.lower(), img_res))
+    if res_q:
+        applied["resolution"] = res_q
+        time.sleep(0.2)
+
+    # 5. Cấp độ tư duy: Cao / Trung bình / Thấp
+    think_raw = str(image_thinking or "Cao").strip().lower()
+    if "trung" in think_raw or "med" in think_raw:
+        think_targets = ("trung bình", "medium")
+    elif "thấp" in think_raw or "low" in think_raw:
+        think_targets = ("thấp", "low")
+    else:
+        think_targets = ("cao", "high")
+    res_th = _click_settings_toggle(
+        driver,
+        ("cấp độ tư duy", "tư duy", "thinking level", "thinking"),
+        think_targets,
+    )
+    if not res_th:
+        res_th = _click_exact_option(driver, think_targets)
+    if res_th:
+        applied["thinking"] = res_th
+        time.sleep(0.2)
+
+    # 6. Số lượng đầu ra: x1
+    res_cnt = _click_settings_toggle(
+        driver,
+        ("số lượng kết quả đầu ra", "number of outputs", "outputs"),
+        ("x1",),
+    )
+    if res_cnt:
+        applied["outputs_per_prompt"] = "x1"
+        time.sleep(0.2)
+
+    _close_settings_popover(driver)
+    log_cb(f"🎨 Đã áp dụng cấu hình ảnh Flow: {applied}")
+    return applied
+
+
+def _find_downloaded_image_file(download_dir: Path, before_files: set[Path]) -> Optional[Path]:
+    current_files = set(download_dir.iterdir())
+    new_files = sorted(
+        current_files - before_files,
+        key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+        reverse=True,
+    )
+    for f in new_files:
+        if not f.is_file():
+            continue
+        if f.suffix.lower() in (".crdownload", ".tmp", ".part"):
+            continue
+        if f.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
+            try:
+                size1 = f.stat().st_size
+                if size1 <= 4096:
+                    continue
+                time.sleep(0.4)
+                size2 = f.stat().st_size
+                if size1 == size2:
+                    return f
+            except OSError:
+                continue
+    return None
+
+
+def _save_image_bytes_as_png(raw_bytes: bytes, dest: Path) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    img = QImage()
+    if img.loadFromData(raw_bytes) and img.save(str(dest), "PNG"):
+        if dest.is_file() and dest.stat().st_size > 2048:
+            return dest
+    dest.write_bytes(raw_bytes)
+    return dest
+
+
+def _download_flow_generated_image(
+    driver: Any,
+    img_item: dict[str, Any],
+    download_dir: Path,
+    output_path: Path,
+    *,
+    preferred_resolution: str = "2K",
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Path:
+    """Download newly generated image from Google Flow (preferring 2K via menu, then HTTP/blob fallback) and save as PNG."""
+    log_cb = log_cb or (lambda _m: None)
+    dl_dir = Path(download_dir).resolve()
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    dest = Path(output_path).resolve()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    before_files = set(dl_dir.iterdir())
+    img_src = str(img_item.get("img_src") or img_item.get("src") or "").strip()
+    prefer_2k = "2k" in str(preferred_resolution or "2K").lower()
+    res_labels = (
+        ("2k", "kích thước gốc", "original", "1k")
+        if prefer_2k
+        else ("1k", "kích thước gốc", "original", "2k")
+    )
+
+    opened_context_menu = False
+    try:
+        target_el = _locate_target_media_element(driver, img_item)
+        if target_el is not None:
+            try:
+                driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", target_el)
+                time.sleep(0.15)
+                from selenium.webdriver.common.action_chains import ActionChains
+
+                ActionChains(driver).move_to_element(target_el).pause(0.25).context_click(target_el).perform()
+                time.sleep(0.45)
+                opened_context_menu = _has_open_menu_overlay(driver)
+            except Exception:
+                pass
+
+        if not opened_context_menu:
+            try:
+                ok_ctx = driver.execute_script("""
+                    const targetImg = String(arguments[0] || '');
+                    const isVis = el => { if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+                    const imgs = Array.from(document.querySelectorAll('img')).filter(im => !im.closest('aside, nav, header, .settings-content') && isVis(im));
+                    const el = (targetImg ? imgs.find(im => (im.currentSrc || im.src || '').trim() === targetImg) : null) || imgs[imgs.length - 1];
+                    if (!el) return false;
+                    el.scrollIntoView({block: 'center'});
+                    const r = el.getBoundingClientRect();
+                    el.dispatchEvent(new MouseEvent('contextmenu', {bubbles: true, cancelable: true, button: 2, buttons: 2, clientX: r.left + r.width/2, clientY: r.top + r.height/2}));
+                    return true;
+                """, img_src)
+                if ok_ctx:
+                    time.sleep(0.45)
+                    opened_context_menu = _has_open_menu_overlay(driver)
+            except Exception:
+                pass
+
+        if opened_context_menu:
+            dl_lbl, has_submenu = _click_menu_option(
+                driver,
+                ("tải xuống", "download"),
+                icon_cues=("download", "file_download"),
+            )
+            if dl_lbl:
+                time.sleep(0.45 if has_submenu else 0.35)
+                _click_menu_option(driver, res_labels)
+                start_wait = time.monotonic()
+                while time.monotonic() - start_wait < 15.0:
+                    found = _find_downloaded_image_file(dl_dir, before_files)
+                    if found is not None:
+                        saved = _save_image_bytes_as_png(found.read_bytes(), dest)
+                        try:
+                            found.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        log_cb(f"✔ Đã tải ảnh mới từ Flow ({preferred_resolution}): {saved.name}")
+                        return saved
+                    time.sleep(0.5)
+    finally:
+        if opened_context_menu:
+            _dismiss_flow_overlays(driver)
+
+    # Fallback 1: Direct HTTP download with driver cookies
+    if img_src.lower().startswith(("http://", "https://")):
+        try:
+            sess = requests.Session()
+            for c in (driver.get_cookies() or []):
+                if c.get("name"):
+                    sess.cookies.set(c["name"], c.get("value", ""), domain=c.get("domain"))
+            resp = sess.get(img_src, timeout=30)
+            resp.raise_for_status()
+            if len(resp.content) > 2048:
+                saved = _save_image_bytes_as_png(resp.content, dest)
+                log_cb(f"✔ Đã tải ảnh mới từ Flow (URL): {saved.name}")
+                return saved
+        except Exception:
+            pass
+
+    # Fallback 2: data: URI or browser fetch/canvas read for blob: images
+    if img_src.startswith("data:image/") and "," in img_src:
+        try:
+            b64_data = img_src.split(",", 1)[1]
+            raw_bytes = base64.b64decode(b64_data)
+            if len(raw_bytes) > 2048:
+                return _save_image_bytes_as_png(raw_bytes, dest)
+        except Exception:
+            pass
+
+    if img_src:
+        try:
+            b64_str = driver.execute_async_script("""
+                const url = arguments[0];
+                const done = arguments[arguments.length - 1];
+                fetch(url).then(r => r.blob()).then(blob => {
+                    const reader = new FileReader();
+                    reader.onloadend = () => done(String(reader.result || ''));
+                    reader.onerror = () => done('');
+                    reader.readAsDataURL(blob);
+                }).catch(() => done(''));
+            """, img_src)
+            if isinstance(b64_str, str) and "," in b64_str:
+                raw_bytes = base64.b64decode(b64_str.split(",", 1)[1])
+                if len(raw_bytes) > 2048:
+                    return _save_image_bytes_as_png(raw_bytes, dest)
+        except Exception:
+            pass
+
+    raise ProviderError("Không thể tải ảnh mới đã tạo từ Google Flow.")
+
+
 class VeoFlowProvider(IProvider):
     """
-    Provider kết nối Google Flow (Veo 3 / Veo 3.1 / Veo 2) cho chức năng Tạo Video Playlist (AI).
+    Provider kết nối Google Flow (Veo 3 / Veo 3.1 / Veo 2 & Nano Banana 3) cho Tạo Video Playlist (AI).
     - Dùng chung VeoFlowAccountStore với Veo 3 Flow Studio (Chrome Profile hoặc Cookie).
-    - Tự động chọn mode 'frames' (Khung hình) khi có thumbnail YouTube thật và
-      'ingredients' (Thành phần / Text-to-Video) khi chạy prompt thủ công.
-    - Hỗ trợ tự động chuyển về Veo 3.1 - Lite [Lower Priority] khi hết tín dụng
-      và tự động xoay vòng tài khoản Google Flow khả dụng.
+    - Hỗ trợ Bước 1: vẽ lại ảnh thumbnail mới từ thumbnail YouTube bằng model ảnh (Nano Banana 3 - 2K - Cao).
+    - Hỗ trợ Bước 2: tạo video từ ảnh mới ở chế độ 'frames' (Khung hình / Bắt đầu) hoặc 'ingredients' khi không có ảnh.
+    - Tự động chuyển về Veo 3.1 - Lite [Lower Priority] khi hết tín dụng và xoay vòng tài khoản khả dụng.
     """
 
     def __init__(
@@ -129,6 +1134,9 @@ class VeoFlowProvider(IProvider):
         account_id: str = "",
         resolution: str = "1080p",
         headless: bool = False,
+        image_model: str = "Nano Banana 3",
+        image_resolution: str = "2K",
+        image_thinking: str = "Cao",
         start_url: str = VEO_FLOW_START_URL,
         ffmpeg_path: str = "ffmpeg",
         ffprobe_path: str = "ffprobe",
@@ -141,6 +1149,9 @@ class VeoFlowProvider(IProvider):
         self.account_id = str(account_id or "").strip()
         self.resolution = "720p" if str(resolution or "1080p").strip().lower() == "720p" else "1080p"
         self.headless = bool(headless)
+        self.image_model = str(image_model or "").strip() or VEO_FLOW_IMAGE_MODELS[0]
+        self.image_resolution = "1K" if str(image_resolution or "2K").strip().upper() == "1K" else "2K"
+        self.image_thinking = str(image_thinking or "Cao").strip() or "Cao"
         self.start_url = str(start_url or VEO_FLOW_START_URL).strip() or VEO_FLOW_START_URL
         self.ffmpeg_path = ffmpeg_path or "ffmpeg"
         self.ffprobe_path = ffprobe_path or "ffprobe"
@@ -157,7 +1168,7 @@ class VeoFlowProvider(IProvider):
         self._lower_priority_verified: bool = False
         self._lower_priority_fallback_attempted: bool = False
         self._logged_zero_credit_notice: bool = False
-        self._applied_settings_key: Optional[tuple[str, str, str, str]] = None
+        self._applied_settings_key: Optional[tuple[str, ...]] = None
 
         self._known_video_keys: set[str] = set()
         self._known_failed_cards: int = 0
@@ -197,7 +1208,6 @@ class VeoFlowProvider(IProvider):
             pinned = next((a for a in all_accounts if a.account_id == self.account_id), None)
             if pinned is not None:
                 return [pinned] if self._account_has_credentials(pinned) else []
-            # If the pinned account was deleted from the store, fall back to auto rotation
             self.account_id = ""
 
         usable = [a for a in all_accounts if self._account_has_credentials(a)]
@@ -515,7 +1525,7 @@ class VeoFlowProvider(IProvider):
         force: bool = False,
         progress: Optional[Callable[[int, str], None]] = None,
     ) -> dict[str, Any]:
-        key = (flow_settings.model, flow_settings.mode, flow_settings.aspect_ratio, flow_settings.duration)
+        key = ("video", flow_settings.model, flow_settings.mode, flow_settings.aspect_ratio, flow_settings.duration)
         if not force and self._applied_settings_key == key:
             return {"model": self._effective_model}
 
@@ -537,6 +1547,29 @@ class VeoFlowProvider(IProvider):
             )
 
         self._lower_priority_verified = is_lower_priority_veo_model(str((applied or {}).get("model") or ""))
+        self._applied_settings_key = key
+        return applied or {}
+
+    def _ensure_image_settings_applied(
+        self,
+        driver: Any,
+        aspect_ratio: str,
+        *,
+        force: bool = False,
+        progress: Optional[Callable[[int, str], None]] = None,
+    ) -> dict[str, Any]:
+        key = ("image", self.image_model, aspect_ratio, self.image_resolution, self.image_thinking)
+        if not force and self._applied_settings_key == key:
+            return {"model": self.image_model}
+
+        applied = _apply_flow_image_settings(
+            driver,
+            aspect_ratio=aspect_ratio,
+            image_model=self.image_model,
+            image_resolution=self.image_resolution,
+            image_thinking=self.image_thinking,
+            log_cb=lambda m: self._emit_progress(progress, 20, m),
+        )
         self._applied_settings_key = key
         return applied or {}
 
@@ -570,6 +1603,7 @@ class VeoFlowProvider(IProvider):
             self._effective_model = VEO_LOW_PRIORITY_FALLBACK_MODEL
             self._lower_priority_verified = True
             self._applied_settings_key = (
+                "video",
                 self._effective_model,
                 mode,
                 aspect_ratio,
@@ -584,6 +1618,298 @@ class VeoFlowProvider(IProvider):
             if acc.account_id not in self._exhausted_account_ids:
                 return acc
         return None
+
+    def _with_account_session(
+        self,
+        operation: Callable[[Any, VeoFlowAccount], Path],
+        *,
+        progress: Optional[Callable[[int, str], None]] = None,
+        cancelled: Optional[Callable[[], bool]] = None,
+        action_label: str = "xử lý trên Google Flow",
+    ) -> Path:
+        last_account_error = ""
+        while True:
+            if cancelled and cancelled():
+                raise ProviderError("Tác vụ đã bị dừng bởi người dùng.")
+
+            account = self._active_account
+            driver = self._driver
+            if (
+                account is None
+                or driver is None
+                or account.account_id in self._exhausted_account_ids
+                or (self.account_id and account.account_id != self.account_id)
+            ):
+                account = self._get_next_candidate_account()
+                if account is None:
+                    raise CookieExpiredError(
+                        last_account_error
+                        or "Tất cả tài khoản Google Flow khả dụng đều đã hết phiên hoặc hết hạn mức. "
+                        "Hãy đăng nhập lại hoặc dán cookie mới."
+                    )
+                try:
+                    driver = self._open_account_session(account, progress=progress, cancelled=cancelled)
+                except (VeoSessionExpiredError, VeoQuotaExceededError) as sess_err:
+                    last_account_error = str(sess_err)
+                    status_key = "quota" if isinstance(sess_err, VeoQuotaExceededError) else "expired"
+                    self._mark_account_status(account, status_key, last_account_error)
+                    self._exhausted_account_ids.add(account.account_id)
+                    self._close_driver()
+                    continue
+                except ProviderError:
+                    raise
+                except Exception as exc:
+                    raise ProviderError(f"Không thể khởi tạo phiên Google Flow ({account.name}): {exc}") from exc
+
+            try:
+                return operation(driver, account)
+            except VeoQuotaExceededError as q_err:
+                last_account_error = str(q_err)
+                self._mark_account_status(account, "quota", last_account_error)
+                self._exhausted_account_ids.add(account.account_id)
+                self._emit_progress(
+                    progress,
+                    15,
+                    f"Tài khoản '{account.name}' hết hạn mức ({last_account_error}) — chuyển tài khoản tiếp theo...",
+                )
+                self._close_driver()
+                continue
+            except VeoSessionExpiredError as s_err:
+                last_account_error = str(s_err)
+                self._mark_account_status(account, "expired", last_account_error)
+                self._exhausted_account_ids.add(account.account_id)
+                self._emit_progress(
+                    progress,
+                    15,
+                    f"Tài khoản '{account.name}' hết phiên ({last_account_error}) — chuyển tài khoản tiếp theo...",
+                )
+                self._close_driver()
+                continue
+            except VeoPromptRejectedError as p_err:
+                raise ProviderError(str(p_err)) from p_err
+            except ProviderError:
+                raise
+            except Exception as exc:
+                raise ProviderError(f"Lỗi {action_label} ({account.name}): {exc}") from exc
+
+    def _run_image_redesign_on_driver(
+        self,
+        driver: Any,
+        reference_image: Path,
+        prompt: str,
+        aspect_ratio: str,
+        final_dest: Path,
+        progress: Optional[Callable[[int, str], None]] = None,
+        cancelled: Optional[Callable[[], bool]] = None,
+    ) -> Path:
+        unusual_f5_count = 0
+        clean_prompt = str(prompt or "").strip() or DEFAULT_FLOW_IMAGE_REDESIGN_PROMPT
+        ref_path = Path(reference_image).resolve()
+
+        while True:
+            if cancelled and cancelled():
+                raise ProviderError("Tác vụ đã bị dừng bởi người dùng.")
+
+            was_on_dashboard = _has_new_project_button(driver)
+            if not ensure_flow_project_workspace(
+                driver,
+                start_url=self.start_url,
+                create_new_project=False,
+                log_cb=lambda m: self._emit_progress(progress, 18, m),
+            ):
+                raise ProviderError("Không tìm thấy khung nhập prompt trên Google Flow.")
+
+            for base_v in snapshot_flow_videos(driver):
+                self._known_video_keys.update(_video_item_identifiers(base_v))
+
+            self._ensure_image_settings_applied(driver, aspect_ratio, force=was_on_dashboard, progress=progress)
+
+            self._emit_progress(progress, 22, f"Đang tải ảnh gốc '{ref_path.name}' lên Google Flow ({self.image_model})...")
+            attached = _attach_image_to_flow_composer(
+                driver,
+                ref_path,
+                mode="image",
+                log_cb=lambda m: self._emit_progress(progress, 22, m),
+            )
+            if not attached:
+                self._ensure_image_settings_applied(driver, aspect_ratio, force=True, progress=progress)
+                attached = _attach_image_to_flow_composer(
+                    driver,
+                    ref_path,
+                    mode="image",
+                    log_cb=lambda m: self._emit_progress(progress, 22, m),
+                )
+            if not attached:
+                raise ProviderError(
+                    f"Không thể đính kèm ảnh gốc '{ref_path.name}' lên Google Flow để tạo ảnh mới."
+                )
+
+            self._emit_progress(progress, 26, f"Đang gửi prompt tạo ảnh mới ({self.image_model} • {self.image_resolution})...")
+            if not fill_flow_prompt(driver, clean_prompt):
+                raise ProviderError("Không thể điền prompt tạo ảnh mới trên Google Flow.")
+            time.sleep(0.35)
+            if not submit_flow_prompt(driver):
+                raise ProviderError("Không bấm được nút Tạo ảnh trên Google Flow.")
+            _wait_composer_cleared(driver, timeout=2.5)
+
+            err_kind, err_msg = check_flow_page_errors(driver, known_failed_cards=self._known_failed_cards)
+            if err_kind in ("quota", "credits_dialog"):
+                raise VeoQuotaExceededError(err_msg)
+            if err_kind == "session":
+                raise VeoSessionExpiredError(err_msg)
+            if err_kind == "policy":
+                raise VeoPromptRejectedError(err_msg)
+            if err_kind == "unusual_activity":
+                if has_interactive_captcha_challenge(driver):
+                    raise VeoSessionExpiredError(
+                        "Phát hiện xác minh CAPTCHA tương tác trên Google Flow — dừng tài khoản này để chuyển TK khác."
+                    )
+                unusual_f5_count += 1
+                if unusual_f5_count > self.max_unusual_retries:
+                    raise VeoQuotaExceededError(
+                        f"Google Flow liên tục báo hoạt động bất thường khi tạo ảnh sau {self.max_unusual_retries} lần F5."
+                    )
+                time.sleep(min(15.0, 3.0 * unusual_f5_count))
+                flow_dummy = self._build_flow_settings(self.model, "ingredients", aspect_ratio, "8 giây")
+                ok_rec = recover_flow_workspace_via_f5(
+                    driver,
+                    flow_dummy,
+                    start_url=self.start_url,
+                    log_cb=lambda m: self._emit_progress(progress, 26, m),
+                )
+                if not ok_rec:
+                    raise VeoSessionExpiredError("Không khôi phục được Google Flow sau khi F5.")
+                self._applied_settings_key = None
+                self._known_failed_cards, _ = count_flow_failed_cards(driver)
+                continue
+
+            start_wait = time.monotonic()
+            img_timeout = min(self.generation_timeout, 240.0)
+            target_img_item: Optional[dict[str, Any]] = None
+            retry_after_recovery = False
+
+            while time.monotonic() - start_wait < img_timeout:
+                if cancelled and cancelled():
+                    raise ProviderError("Tác vụ đã bị dừng bởi người dùng.")
+
+                err_kind, err_msg = check_flow_page_errors(driver, known_failed_cards=self._known_failed_cards)
+                if err_kind in ("quota", "credits_dialog"):
+                    raise VeoQuotaExceededError(err_msg)
+                if err_kind == "session":
+                    raise VeoSessionExpiredError(err_msg)
+                if err_kind == "policy":
+                    raise VeoPromptRejectedError(err_msg)
+                if err_kind == "unusual_activity":
+                    if has_interactive_captcha_challenge(driver):
+                        raise VeoSessionExpiredError(
+                            "Phát hiện xác minh CAPTCHA tương tác trên Google Flow — dừng tài khoản này để chuyển TK khác."
+                        )
+                    unusual_f5_count += 1
+                    if unusual_f5_count > self.max_unusual_retries:
+                        raise VeoQuotaExceededError(
+                            f"Google Flow liên tục báo hoạt động bất thường khi tạo ảnh sau {self.max_unusual_retries} lần F5."
+                        )
+                    time.sleep(min(15.0, 3.0 * unusual_f5_count))
+                    flow_dummy = self._build_flow_settings(self.model, "ingredients", aspect_ratio, "8 giây")
+                    ok_rec = recover_flow_workspace_via_f5(
+                        driver,
+                        flow_dummy,
+                        start_url=self.start_url,
+                        log_cb=lambda m: self._emit_progress(progress, 30, m),
+                    )
+                    if not ok_rec:
+                        raise VeoSessionExpiredError("Không khôi phục được Google Flow sau khi F5.")
+                    self._applied_settings_key = None
+                    self._known_failed_cards, _ = count_flow_failed_cards(driver)
+                    retry_after_recovery = True
+                    break
+
+                all_items = snapshot_flow_videos(driver)
+                new_images = [
+                    it for it in all_items
+                    if (str(it.get("img_src") or "").strip() or it.get("kind") == "tile")
+                    and not (self._known_video_keys & _video_item_identifiers(it))
+                ]
+                if new_images:
+                    target_img_item = new_images[0]
+                    break
+
+                elapsed = int(time.monotonic() - start_wait)
+                pct = min(80, int(28 + (elapsed / 60.0) * 52))
+                self._emit_progress(
+                    progress,
+                    pct,
+                    f"Google Flow đang vẽ lại ảnh ({self.image_model} • {self.image_resolution}) • {elapsed}s...",
+                )
+                time.sleep(2.0)
+
+            if retry_after_recovery:
+                continue
+
+            if target_img_item is None:
+                raise ProviderError(
+                    f"Quá thời gian chờ ({int(img_timeout)}s) nhưng Google Flow chưa tạo xong ảnh mới."
+                )
+
+            dl_dir = self._download_dir
+            if dl_dir is None:
+                dl_dir = Path(tempfile.mkdtemp(prefix="veo_playlist_dl_", dir=CACHE_DIR))
+                self._download_dir = dl_dir
+
+            try:
+                saved = _download_flow_generated_image(
+                    driver,
+                    target_img_item,
+                    dl_dir,
+                    final_dest,
+                    preferred_resolution=self.image_resolution,
+                    log_cb=lambda m: self._emit_progress(progress, 92, m),
+                )
+            finally:
+                # Always mark the generated image card as consumed so Stage 2 (Veo video) never picks it up!
+                self._known_video_keys.update(_video_item_identifiers(target_img_item))
+                _mark_video_card_downloaded(driver, target_img_item)
+
+            self._emit_progress(progress, 100, f"Đã tạo xong ảnh mới ({self.image_model}): {saved.name}")
+            return saved
+
+    def redesign_image(
+        self,
+        reference_image: Path,
+        prompt: str,
+        width: int = 1280,
+        height: int = 704,
+        output_path: Optional[Path] = None,
+        progress: Optional[Callable[[int, str], None]] = None,
+        cancelled: Optional[Callable[[], bool]] = None,
+    ) -> Path:
+        """Stage 1: Upload reference thumbnail to Google Flow Image mode (Nano Banana 3 - 2K - Cao) and download redesigned PNG."""
+        ok, msg = self.check_health()
+        if not ok:
+            raise CookieExpiredError(msg)
+
+        final_dest = (
+            Path(output_path).resolve()
+            if output_path
+            else Path(tempfile.mktemp(prefix="flow_img_", suffix=".png", dir=CACHE_DIR))
+        )
+        final_dest.parent.mkdir(parents=True, exist_ok=True)
+        aspect_ratio = _map_resolution_to_aspect_ratio(width, height)
+
+        return self._with_account_session(
+            lambda driver, _acc: self._run_image_redesign_on_driver(
+                driver=driver,
+                reference_image=reference_image,
+                prompt=prompt,
+                aspect_ratio=aspect_ratio,
+                final_dest=final_dest,
+                progress=progress,
+                cancelled=cancelled,
+            ),
+            progress=progress,
+            cancelled=cancelled,
+            action_label="tạo ảnh mới trên Google Flow",
+        )
 
     def _run_job_on_driver(
         self,
@@ -621,26 +1947,24 @@ class VeoFlowProvider(IProvider):
 
             if has_ref_image and image_path is not None:
                 self._emit_progress(progress, 22, f"Đang tải ảnh '{Path(image_path).name}' lên Google Flow...")
-                attached = attach_flow_reference_image(
+                attached = _attach_image_to_flow_composer(
                     driver,
                     Path(image_path),
+                    mode="frames",
                     log_cb=lambda m: self._emit_progress(progress, 22, m),
                 )
-                if attached:
-                    _confirm_flow_image_crop_if_needed(driver)
-                else:
+                if not attached:
                     self._ensure_settings_applied(driver, flow_settings, force=True, progress=progress)
-                    attached = attach_flow_reference_image(
+                    attached = _attach_image_to_flow_composer(
                         driver,
                         Path(image_path),
+                        mode="frames",
                         log_cb=lambda m: self._emit_progress(progress, 22, m),
                     )
-                    if attached:
-                        _confirm_flow_image_crop_if_needed(driver)
-                    else:
-                        raise ProviderError(
-                            f"Không thể đính kèm ảnh thumbnail '{Path(image_path).name}' lên Google Flow."
-                        )
+                if not attached:
+                    raise ProviderError(
+                        f"Không thể đính kèm ảnh thumbnail '{Path(image_path).name}' lên Google Flow."
+                    )
 
             self._emit_progress(progress, 26, f"Đang gửi prompt lên Google Flow ({self._effective_model})...")
             if not fill_flow_prompt(driver, prompt):
@@ -864,79 +2188,21 @@ class VeoFlowProvider(IProvider):
         aspect_ratio = _map_resolution_to_aspect_ratio(width, height)
         duration = _map_duration_to_flow(duration_seconds)
 
-        last_account_error = ""
-        while True:
-            if cancelled and cancelled():
-                raise ProviderError("Tác vụ đã bị dừng bởi người dùng.")
-
-            account = self._active_account
-            driver = self._driver
-            if (
-                account is None
-                or driver is None
-                or account.account_id in self._exhausted_account_ids
-                or (self.account_id and account.account_id != self.account_id)
-            ):
-                account = self._get_next_candidate_account()
-                if account is None:
-                    raise CookieExpiredError(
-                        last_account_error
-                        or "Tất cả tài khoản Google Flow khả dụng đều đã hết phiên hoặc hết hạn mức. "
-                        "Hãy đăng nhập lại hoặc dán cookie mới."
-                    )
-                try:
-                    driver = self._open_account_session(account, progress=progress, cancelled=cancelled)
-                except (VeoSessionExpiredError, VeoQuotaExceededError) as sess_err:
-                    last_account_error = str(sess_err)
-                    status_key = "quota" if isinstance(sess_err, VeoQuotaExceededError) else "expired"
-                    self._mark_account_status(account, status_key, last_account_error)
-                    self._exhausted_account_ids.add(account.account_id)
-                    self._close_driver()
-                    continue
-                except ProviderError:
-                    raise
-                except Exception as exc:
-                    raise ProviderError(f"Không thể khởi tạo phiên Google Flow ({account.name}): {exc}") from exc
-
-            try:
-                return self._run_job_on_driver(
-                    driver=driver,
-                    account=account,
-                    image_path=image_path,
-                    prompt=prompt,
-                    has_ref_image=has_ref_image,
-                    mode=mode,
-                    aspect_ratio=aspect_ratio,
-                    duration=duration,
-                    final_dest=final_dest,
-                    progress=progress,
-                    cancelled=cancelled,
-                )
-            except VeoQuotaExceededError as q_err:
-                last_account_error = str(q_err)
-                self._mark_account_status(account, "quota", last_account_error)
-                self._exhausted_account_ids.add(account.account_id)
-                self._emit_progress(
-                    progress,
-                    15,
-                    f"Tài khoản '{account.name}' hết hạn mức ({last_account_error}) — chuyển tài khoản tiếp theo...",
-                )
-                self._close_driver()
-                continue
-            except VeoSessionExpiredError as s_err:
-                last_account_error = str(s_err)
-                self._mark_account_status(account, "expired", last_account_error)
-                self._exhausted_account_ids.add(account.account_id)
-                self._emit_progress(
-                    progress,
-                    15,
-                    f"Tài khoản '{account.name}' hết phiên ({last_account_error}) — chuyển tài khoản tiếp theo...",
-                )
-                self._close_driver()
-                continue
-            except VeoPromptRejectedError as p_err:
-                raise ProviderError(str(p_err)) from p_err
-            except ProviderError:
-                raise
-            except Exception as exc:
-                raise ProviderError(f"Lỗi tạo video trên Google Flow ({account.name}): {exc}") from exc
+        return self._with_account_session(
+            lambda driver, acc: self._run_job_on_driver(
+                driver=driver,
+                account=acc,
+                image_path=image_path,
+                prompt=prompt,
+                has_ref_image=has_ref_image,
+                mode=mode,
+                aspect_ratio=aspect_ratio,
+                duration=duration,
+                final_dest=final_dest,
+                progress=progress,
+                cancelled=cancelled,
+            ),
+            progress=progress,
+            cancelled=cancelled,
+            action_label="tạo video trên Google Flow",
+        )

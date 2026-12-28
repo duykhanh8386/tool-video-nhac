@@ -52,7 +52,13 @@ from playlist_ai.core.track_scanner import TrackInfo, scan_mp3_folder
 from playlist_ai.core.youtube_thumb import DEFAULT_MASTER_VISUALIZER_PROMPT
 from playlist_ai.providers.base import CookieExpiredError, IProvider, ProviderError
 from playlist_ai.providers.muse_provider import MuseProvider
-from playlist_ai.providers.veo_flow_provider import VeoFlowProvider
+from playlist_ai.providers.veo_flow_provider import (
+    DEFAULT_FLOW_IMAGE_REDESIGN_PROMPT,
+    VEO_FLOW_IMAGE_MODELS,
+    VEO_FLOW_IMAGE_RESOLUTIONS,
+    VEO_FLOW_IMAGE_THINKING_LEVELS,
+    VeoFlowProvider,
+)
 from playlist_ai.providers.wan_provider import WanProvider
 from utils.paths import USER_DATA_ROOT
 
@@ -254,6 +260,9 @@ class PlaylistStudioPage(QWidget):
             account_id=getattr(self.settings, "playlist_flow_account_id", "") or "",
             resolution=getattr(self.settings, "playlist_flow_resolution", "1080p") or "1080p",
             headless=bool(getattr(self.settings, "playlist_flow_headless", False)),
+            image_model=getattr(self.settings, "playlist_flow_image_model", VEO_FLOW_IMAGE_MODELS[0]) or VEO_FLOW_IMAGE_MODELS[0],
+            image_resolution=getattr(self.settings, "playlist_flow_image_resolution", "2K") or "2K",
+            image_thinking=getattr(self.settings, "playlist_flow_image_thinking", "Cao") or "Cao",
             start_url=getattr(self.settings, "veo_flow_start_url", VEO_FLOW_START_URL) or VEO_FLOW_START_URL,
             ffmpeg_path=self.settings.ffmpeg_path or "ffmpeg",
             ffprobe_path=self.settings.ffprobe_path or "ffprobe",
@@ -428,6 +437,79 @@ class PlaylistStudioPage(QWidget):
             "color: #0369a1; background: #f0f9ff; padding: 8px 10px; border-radius: 6px; font-size: 11px; border: 1px solid #bae6fd;"
         )
         auto_yt_layout.addWidget(info_box)
+
+        # Khối tạo ảnh mới trên Google Flow (Nano Banana 3 - 2K - Cao) trước khi tạo video
+        self.flow_redesign_check = QCheckBox(
+            "🎨 Vẽ lại Thumbnail YouTube thành ảnh mới bằng Google Flow (Nano Banana 3)"
+        )
+        self.flow_redesign_check.setStyleSheet("font-weight: bold; color: #0f172a;")
+        redesign_enabled = bool(getattr(self.settings, "playlist_flow_redesign_thumb", True))
+        self.flow_redesign_check.setChecked(redesign_enabled)
+        self.flow_redesign_check.toggled.connect(self._on_flow_redesign_toggled)
+        auto_yt_layout.addWidget(self.flow_redesign_check)
+
+        self.flow_image_cfg_panel = QWidget()
+        self.flow_image_cfg_panel.setStyleSheet(
+            "QWidget#flowImgCfg { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 6px; }"
+        )
+        self.flow_image_cfg_panel.setObjectName("flowImgCfg")
+        flow_img_layout = QVBoxLayout(self.flow_image_cfg_panel)
+        flow_img_layout.setContentsMargins(8, 8, 8, 8)
+        flow_img_layout.setSpacing(6)
+
+        flow_img_row = QHBoxLayout()
+        flow_img_row.addWidget(QLabel("Model ảnh:"))
+        self.flow_image_model_combo = QComboBox()
+        self.flow_image_model_combo.setEditable(True)
+        for img_model in VEO_FLOW_IMAGE_MODELS:
+            self.flow_image_model_combo.addItem(img_model)
+        saved_img_model = getattr(self.settings, "playlist_flow_image_model", VEO_FLOW_IMAGE_MODELS[0]) or VEO_FLOW_IMAGE_MODELS[0]
+        if self.flow_image_model_combo.findText(saved_img_model) < 0:
+            self.flow_image_model_combo.addItem(saved_img_model)
+        self.flow_image_model_combo.setCurrentText(saved_img_model)
+        self.flow_image_model_combo.currentTextChanged.connect(self._on_flow_image_model_changed)
+        flow_img_row.addWidget(self.flow_image_model_combo, 1)
+
+        flow_img_row.addWidget(QLabel("Ảnh:"))
+        self.flow_image_res_combo = QComboBox()
+        for r_opt in VEO_FLOW_IMAGE_RESOLUTIONS:
+            self.flow_image_res_combo.addItem(r_opt, r_opt)
+        saved_img_res = getattr(self.settings, "playlist_flow_image_resolution", "2K") or "2K"
+        r_idx = self.flow_image_res_combo.findData(saved_img_res)
+        self.flow_image_res_combo.setCurrentIndex(r_idx if r_idx >= 0 else 0)
+        self.flow_image_res_combo.currentIndexChanged.connect(self._on_flow_image_resolution_changed)
+        flow_img_row.addWidget(self.flow_image_res_combo)
+
+        flow_img_row.addWidget(QLabel("Tư duy:"))
+        self.flow_image_thinking_combo = QComboBox()
+        for t_opt in VEO_FLOW_IMAGE_THINKING_LEVELS:
+            self.flow_image_thinking_combo.addItem(t_opt, t_opt)
+        saved_think = getattr(self.settings, "playlist_flow_image_thinking", "Cao") or "Cao"
+        t_idx = self.flow_image_thinking_combo.findData(saved_think)
+        self.flow_image_thinking_combo.setCurrentIndex(t_idx if t_idx >= 0 else 0)
+        self.flow_image_thinking_combo.currentIndexChanged.connect(self._on_flow_image_thinking_changed)
+        flow_img_row.addWidget(self.flow_image_thinking_combo)
+        flow_img_layout.addLayout(flow_img_row)
+
+        img_prompt_header = QHBoxLayout()
+        img_prompt_header.addWidget(QLabel("Prompt vẽ lại ảnh mới (gửi kèm Thumbnail YouTube):"))
+        btn_reset_img_prompt = QPushButton("↺ Khôi phục Prompt ảnh")
+        btn_reset_img_prompt.setStyleSheet("font-size: 11px; padding: 2px 8px;")
+        btn_reset_img_prompt.clicked.connect(self._reset_default_flow_image_prompt)
+        img_prompt_header.addStretch()
+        img_prompt_header.addWidget(btn_reset_img_prompt)
+        flow_img_layout.addLayout(img_prompt_header)
+
+        self.flow_image_prompt_edit = QPlainTextEdit()
+        saved_img_prompt = getattr(self.settings, "playlist_flow_image_prompt", "") or DEFAULT_FLOW_IMAGE_REDESIGN_PROMPT
+        self.flow_image_prompt_edit.setPlainText(saved_img_prompt)
+        self.flow_image_prompt_edit.setMinimumHeight(64)
+        self.flow_image_prompt_edit.setMaximumHeight(82)
+        self.flow_image_prompt_edit.textChanged.connect(self._on_flow_image_prompt_changed)
+        flow_img_layout.addWidget(self.flow_image_prompt_edit)
+
+        self.flow_image_cfg_panel.setVisible(redesign_enabled)
+        auto_yt_layout.addWidget(self.flow_image_cfg_panel)
 
         master_header_row = QHBoxLayout()
         master_header_row.addWidget(QLabel("Khung Master Prompt gửi AI:"))
@@ -862,6 +944,44 @@ class PlaylistStudioPage(QWidget):
         self.settings_changed.emit()
         self._update_mapping()
 
+    def _on_flow_redesign_toggled(self, checked: bool) -> None:
+        if hasattr(self, "flow_image_cfg_panel"):
+            self.flow_image_cfg_panel.setVisible(bool(checked))
+        setattr(self.settings, "playlist_flow_redesign_thumb", bool(checked))
+        self.settings_changed.emit()
+
+    def _on_flow_image_model_changed(self, text: str) -> None:
+        model = str(text or "").strip() or VEO_FLOW_IMAGE_MODELS[0]
+        self.flow_provider.image_model = model
+        self.flow_provider._applied_settings_key = None
+        setattr(self.settings, "playlist_flow_image_model", model)
+        self.settings_changed.emit()
+
+    def _on_flow_image_resolution_changed(self) -> None:
+        res = str(self.flow_image_res_combo.currentData() or "2K")
+        self.flow_provider.image_resolution = res
+        self.flow_provider._applied_settings_key = None
+        setattr(self.settings, "playlist_flow_image_resolution", res)
+        self.settings_changed.emit()
+
+    def _on_flow_image_thinking_changed(self) -> None:
+        thinking = str(self.flow_image_thinking_combo.currentData() or "Cao")
+        self.flow_provider.image_thinking = thinking
+        self.flow_provider._applied_settings_key = None
+        setattr(self.settings, "playlist_flow_image_thinking", thinking)
+        self.settings_changed.emit()
+
+    def _on_flow_image_prompt_changed(self) -> None:
+        if hasattr(self, "flow_image_prompt_edit"):
+            setattr(self.settings, "playlist_flow_image_prompt", self.flow_image_prompt_edit.toPlainText().strip())
+            self.settings_changed.emit()
+
+    def _reset_default_flow_image_prompt(self) -> None:
+        if hasattr(self, "flow_image_prompt_edit"):
+            self.flow_image_prompt_edit.setPlainText(DEFAULT_FLOW_IMAGE_REDESIGN_PROMPT)
+            setattr(self.settings, "playlist_flow_image_prompt", DEFAULT_FLOW_IMAGE_REDESIGN_PROMPT)
+            self.settings_changed.emit()
+
     def _reset_default_master_prompt(self) -> None:
         if hasattr(self, "master_prompt_edit"):
             self.master_prompt_edit.setPlainText(DEFAULT_MASTER_VISUALIZER_PROMPT)
@@ -1264,7 +1384,7 @@ class PlaylistStudioPage(QWidget):
             status_item = QTableWidgetItem(job.status)
             if job.status == "Hoàn thành":
                 status_item.setForeground(QColor("#16a34a"))
-            elif job.status in {"Đang tạo ảnh", "Đang tạo chuyển động"}:
+            elif job.status in {"Đang tải ảnh", "Đang tạo ảnh", "Đang tạo ảnh mới", "Đang tạo chuyển động"}:
                 status_item.setForeground(QColor("#2563eb"))
             elif job.status == "Lỗi":
                 status_item.setForeground(QColor("#dc2626"))
@@ -1342,11 +1462,22 @@ class PlaylistStudioPage(QWidget):
             self._refresh_jobs_table()
 
         # Tạo và khởi chạy PlaylistBatchRunner
-        pending_providers = {
-            j.provider_key
-            for j in self.queue_manager.jobs
+        use_flow_redesign = bool(
+            hasattr(self, "flow_redesign_check") and self.flow_redesign_check.isChecked()
+        )
+        redesign_prompt = (
+            self.flow_image_prompt_edit.toPlainText().strip()
+            if hasattr(self, "flow_image_prompt_edit")
+            else ""
+        ) or DEFAULT_FLOW_IMAGE_REDESIGN_PROMPT
+
+        pending_jobs = [
+            j for j in self.queue_manager.jobs
             if j.status != "Hoàn thành" or not Path(j.output_video_path).is_file()
-        }
+        ]
+        pending_providers = {j.provider_key for j in pending_jobs}
+        if use_flow_redesign and any(getattr(j, "source_type", "youtube") == "youtube" for j in pending_jobs):
+            pending_providers.add("flow")
         if not self._ensure_flow_login_closed_before_run(pending_providers):
             return
 
@@ -1360,6 +1491,8 @@ class PlaylistStudioPage(QWidget):
             conflict_mode=conflict_mode,
             ffmpeg_path=self.settings.ffmpeg_path or "ffmpeg",
             ffprobe_path=self.settings.ffprobe_path or "ffprobe",
+            redesign_provider=self.flow_provider if use_flow_redesign else None,
+            redesign_prompt=redesign_prompt if use_flow_redesign else "",
         )
         self.runner.job_status_changed.connect(self._on_job_status_changed)
         self.runner.log_signal.connect(self._log)
@@ -1420,7 +1553,18 @@ class PlaylistStudioPage(QWidget):
             QMessageBox.warning(self, "Chưa chọn thư mục", "Vui lòng chọn thư mục lưu video.")
             return
 
-        if not self._ensure_flow_login_closed_before_run({job.provider_key}):
+        use_flow_redesign = bool(
+            hasattr(self, "flow_redesign_check") and self.flow_redesign_check.isChecked()
+        )
+        redesign_prompt = (
+            self.flow_image_prompt_edit.toPlainText().strip()
+            if hasattr(self, "flow_image_prompt_edit")
+            else ""
+        ) or DEFAULT_FLOW_IMAGE_REDESIGN_PROMPT
+        needed_providers = {job.provider_key}
+        if use_flow_redesign and getattr(job, "source_type", "youtube") == "youtube":
+            needed_providers.add("flow")
+        if not self._ensure_flow_login_closed_before_run(needed_providers):
             return
 
         conflict_mode: ConflictResolution = self.conflict_combo.currentData() or "suffix"
@@ -1433,6 +1577,8 @@ class PlaylistStudioPage(QWidget):
             conflict_mode=conflict_mode,
             ffmpeg_path=self.settings.ffmpeg_path or "ffmpeg",
             ffprobe_path=self.settings.ffprobe_path or "ffprobe",
+            redesign_provider=self.flow_provider if use_flow_redesign else None,
+            redesign_prompt=redesign_prompt if use_flow_redesign else "",
         )
         self.runner.job_status_changed.connect(self._on_job_status_changed)
         self.runner.log_signal.connect(self._log)
@@ -1466,7 +1612,7 @@ class PlaylistStudioPage(QWidget):
                 status_item = QTableWidgetItem(status)
                 if status == "Hoàn thành":
                     status_item.setForeground(QColor("#16a34a"))
-                elif status in {"Đang tạo ảnh", "Đang tạo chuyển động"}:
+                elif status in {"Đang tải ảnh", "Đang tạo ảnh", "Đang tạo ảnh mới", "Đang tạo chuyển động"}:
                     status_item.setForeground(QColor("#2563eb"))
                 elif status == "Lỗi":
                     status_item.setForeground(QColor("#dc2626"))
@@ -1489,7 +1635,18 @@ class PlaylistStudioPage(QWidget):
         self._log(f"⚠ PHÁT HIỆN COOKIE/PHIÊN HẾT HẠN: {error_msg}")
         paused_job = next((j for j in self.queue_manager.jobs if j.status == "Tạm dừng"), None)
         active_prov = paused_job.provider_key if paused_job else str(self.provider_combo.currentData() or "muse")
-        if active_prov == "flow":
+        is_flow_error = (
+            active_prov == "flow"
+            or "flow" in str(error_msg or "").lower()
+            or bool(
+                paused_job
+                and getattr(paused_job, "source_type", "youtube") == "youtube"
+                and hasattr(self, "flow_redesign_check")
+                and self.flow_redesign_check.isChecked()
+                and not getattr(paused_job, "redesigned_image_path", "")
+            )
+        )
+        if is_flow_error:
             QTimer.singleShot(100, lambda: self._open_flow_cookie_dialog(is_expired=True))
         else:
             # Mở dialog cho phép nhập cookie mới ngay lập tức
