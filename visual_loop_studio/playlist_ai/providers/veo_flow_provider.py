@@ -307,16 +307,18 @@ def _drop_image_onto_flow_prompt_box(
     driver: Any,
     image_path: Path,
     log_cb: Optional[Callable[[str], None]] = None,
+    *,
+    target_slot: str = "prompt_box",
 ) -> tuple[str, bool]:
     """
     Upload image via CDP Input.dispatchDragEvent directly onto flow-prompt-box
-    (matching phoma's CS/U1 workflow: dragEnter -> wait flow-prompt-box-drop-zone -> dragOver -> drop).
+    (or onto the 'Kết thúc' end-frame slot when target_slot='end_frame').
 
     Returns (status, dispatched):
       - ("dropped", True): drop event was dispatched — caller MUST NOT upload a duplicate copy.
       - ("no_drop_zone", False): dragEnter did not trigger drop zone — no upload sent.
       - ("no_cdp", False): driver does not support execute_cdp_cmd — no upload sent.
-      - ("no_box", False): flow-prompt-box not found — no upload sent.
+      - ("no_box", False): target container not found — no upload sent.
     """
     log_cb = log_cb or (lambda _m: None)
     if not hasattr(driver, "execute_cdp_cmd"):
@@ -324,25 +326,38 @@ def _drop_image_onto_flow_prompt_box(
 
     img = Path(image_path).resolve()
     rect_js = """
+        const targetSlot = String(arguments[0] || 'prompt_box');
         const isVis = el => {
             if (!el) return false;
             const r = el.getBoundingClientRect();
             return r.width > 0 && r.height > 0;
         };
+        const isSidebar = el => !!el.closest('aside, nav, header, .settings-content, flow-prompt-box-settings');
         let box = document.querySelector('flow-prompt-box');
         if (!isVis(box)) {
             const cands = Array.from(document.querySelectorAll('flow-base-prompt-box, textarea, [contenteditable="true"]'))
-                .filter(el => !el.closest('aside, nav, header, .settings-content, flow-prompt-box-settings') && isVis(el));
+                .filter(el => !isSidebar(el) && isVis(el));
             box = cands[cands.length - 1] || null;
         }
-        if (!box) return null;
-        box.scrollIntoView({block: 'center'});
-        const r = box.getBoundingClientRect();
+        let targetEl = null;
+        if (targetSlot === 'end_frame' && box) {
+            const btns = Array.from(box.querySelectorAll('button, [role="button"]')).filter(isVis);
+            targetEl = btns.find(b => {
+                const t = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || ''))
+                    .replace(/\\s+/g, ' ').trim().toLowerCase();
+                if (/bắt đầu|\\bstart\\b|first frame/.test(t)) return false;
+                return /(kết thúc|\\bend\\b|last frame|final frame)/.test(t);
+            }) || null;
+        }
+        const finalTarget = targetEl || box;
+        if (!finalTarget) return null;
+        finalTarget.scrollIntoView({block: 'center'});
+        const r = finalTarget.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0) return null;
         return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
     """
     try:
-        box = driver.execute_script(rect_js)
+        box = driver.execute_script(rect_js, target_slot)
     except Exception:
         return "no_box", False
 
@@ -402,7 +417,8 @@ def _drop_image_onto_flow_prompt_box(
         log_cb(f"⚠ CDP drop lỗi: {exc}")
         return "dropped", True
 
-    log_cb(f"📤 Đã thả ảnh vào flow-prompt-box (CDP drop): {img.name}")
+    slot_lbl = "Kết thúc" if target_slot == "end_frame" else "flow-prompt-box"
+    log_cb(f"📤 Đã thả ảnh vào {slot_lbl} (CDP drop): {img.name}")
     return "dropped", True
 
 
@@ -722,6 +738,81 @@ def _attach_via_datatransfer(driver: Any, image_path: Path) -> bool:
         return False
 
 
+def _has_empty_end_frame_slot(driver: Any) -> bool:
+    """Return True if flow-prompt-box shows a visible empty 'Kết thúc' / 'End' frame slot (no <img> inside)."""
+    script = """
+        const isVis = el => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const isSidebar = el => !!el.closest('aside, nav, header, .settings-content, flow-prompt-box-settings');
+        let root = document.querySelector('flow-prompt-box');
+        if (!isVis(root)) {
+            root = Array.from(document.querySelectorAll('flow-base-prompt-box')).find(isVis) || document.querySelector('main') || document.body;
+        }
+        if (!root) return false;
+        const btns = Array.from(root.querySelectorAll('button, [role="button"]')).filter(b => isVis(b) && !isSidebar(b));
+        return btns.some(b => {
+            const t = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || ''))
+                .replace(/\\s+/g, ' ').trim().toLowerCase();
+            if (/bắt đầu|\\bstart\\b|first frame|swap|hoán đổi|đổi chỗ/.test(t)) return false;
+            if (!/(kết thúc|\\bend\\b|last frame|final frame)/.test(t)) return false;
+            const imgs = Array.from(b.querySelectorAll('img')).filter(im => isVis(im) && im.getBoundingClientRect().width >= 20);
+            return imgs.length === 0;
+        });
+    """
+    try:
+        return bool(driver.execute_script(script))
+    except Exception:
+        return False
+
+
+def _click_composer_end_frame_slot(driver: Any) -> bool:
+    """Locate and click the empty 'Kết thúc' / 'End' / 'Last frame' slot inside flow-prompt-box."""
+    script = """
+        const isVis = el => {
+            if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const isSidebar = el => !!el.closest('aside, nav, header, .settings-content, flow-prompt-box-settings');
+        let root = document.querySelector('flow-prompt-box');
+        if (!isVis(root)) {
+            root = Array.from(document.querySelectorAll('flow-base-prompt-box')).find(isVis) || document.querySelector('main') || document.body;
+        }
+        if (!root) return null;
+        const btns = Array.from(root.querySelectorAll('button, [role="button"]')).filter(b => isVis(b) && !isSidebar(b));
+        const target = btns.find(b => {
+            const t = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || ''))
+                .replace(/\\s+/g, ' ').trim().toLowerCase();
+            if (/bắt đầu|\\bstart\\b|first frame|swap|hoán đổi|đổi chỗ/.test(t)) return false;
+            if (!/(kết thúc|\\bend\\b|last frame|final frame)/.test(t)) return false;
+            const imgs = Array.from(b.querySelectorAll('img')).filter(im => isVis(im) && im.getBoundingClientRect().width >= 20);
+            return imgs.length === 0;
+        }) || null;
+        if (!target) return null;
+        target.scrollIntoView({block: 'center'});
+        return target;
+    """
+    try:
+        el = driver.execute_script(script)
+    except Exception:
+        el = None
+    if el is None:
+        return False
+    try:
+        el.click()
+        return True
+    except Exception:
+        pass
+    try:
+        driver.execute_script("arguments[0].click();", el)
+        return True
+    except Exception:
+        return False
+
+
 def _click_add_to_prompt_in_modal(driver: Any) -> bool:
     """Click the white 'Thêm vào câu lệnh' / 'Add to prompt' button inside Flow's frame picker modal."""
     script = """
@@ -744,21 +835,38 @@ def _click_add_to_prompt_in_modal(driver: Any) -> bool:
             });
             if (target) {
                 target.scrollIntoView({block: 'center'});
-                target.click();
-                return true;
+                return target;
             }
         }
-        return false;
+        return null;
     """
     try:
-        return bool(driver.execute_script(script))
+        target = driver.execute_script(script)
+    except Exception:
+        return False
+    if target is None:
+        return False
+    try:
+        target.click()
+        return True
+    except Exception:
+        pass
+    try:
+        driver.execute_script("arguments[0].click();", target)
+        return True
     except Exception:
         return False
 
 
-def _wait_modal_top_item_ready_and_select(driver: Any, timeout: float = 30.0) -> bool:
-    """Wait until the newest uploaded image in 'Chọn một hình ảnh khung' finishes loading and select it."""
+def _wait_modal_top_item_ready_and_select(
+    driver: Any,
+    timeout: float = 30.0,
+    preferred_name: str = "",
+) -> bool:
+    """Wait until a loaded image row in 'Chọn một hình ảnh khung' is ready (preferring preferred_name[:20]) and select it."""
+    needle = str(preferred_name or "").strip().lower()[:20]
     script = """
+        const needle = String(arguments[0] || '').trim().toLowerCase();
         const isVis = el => {
             if (!el) return false;
             const r = el.getBoundingClientRect();
@@ -771,39 +879,125 @@ def _wait_modal_top_item_ready_and_select(driver: Any, timeout: float = 30.0) ->
                 continue;
             }
             const rows = Array.from(dlg.querySelectorAll('[role="option"], [role="listitem"], li, button')).filter(el => {
-                if (!isVis(el)) return false;
-                if (el.closest('header, nav')) return false;
+                if (!isVis(el) || el.closest('header, nav')) return false;
+                const rt = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/\\s+/g, ' ').trim().toLowerCase();
+                if (/(tải nội dung|tải lên|upload|thêm vào câu lệnh|add to prompt|dùng làm khung|use as frame|đóng|close|hủy|cancel)/.test(rt)) {
+                    return false;
+                }
                 const im = el.querySelector('img');
                 return Boolean(im && isVis(im));
             });
-            if (!rows.length) return 'waiting';
-            const first = rows[0];
-            const im = first.querySelector('img');
-            const rowText = (first.innerText || '').replace(/\\s+/g, ' ').trim();
-            const hasSpinner = Array.from(first.querySelectorAll('mat-spinner, mat-progress-spinner, [role="progressbar"]')).some(isVis);
-            if (!im || !im.complete || im.naturalWidth <= 0 || hasSpinner || /\\b\\d{1,3}\\s*%/.test(rowText)) {
-                return 'uploading';
+            if (!rows.length) return { status: 'waiting' };
+            const isLoaded = (row) => {
+                const im = row.querySelector('img');
+                const rowText = (row.innerText || '').replace(/\\s+/g, ' ').trim();
+                const hasSpinner = Array.from(row.querySelectorAll('mat-spinner, mat-progress-spinner, [role="progressbar"]')).some(isVis);
+                return Boolean(im && im.complete && im.naturalWidth > 0 && !hasSpinner && !/\\b\\d{1,3}\\s*%/.test(rowText));
+            };
+            const loadedRows = rows.filter(isLoaded);
+            if (!loadedRows.length) return { status: 'uploading' };
+            let chosen = null;
+            if (needle) {
+                chosen = loadedRows.find(r => (r.innerText || r.textContent || '').toLowerCase().includes(needle)) || null;
             }
-            const selected = first.getAttribute('aria-selected') === 'true' || first.classList.contains('selected') || first.classList.contains('active');
-            if (!selected) {
-                try { first.click(); } catch (e) {}
-            }
-            return 'ready';
+            if (!chosen) chosen = loadedRows[0];
+            const selected = chosen.getAttribute('aria-selected') === 'true' || chosen.classList.contains('selected') || chosen.classList.contains('active');
+            return { status: 'ready', el: chosen, selected: Boolean(selected) };
         }
-        return 'no_modal';
+        return { status: 'no_modal' };
     """
     deadline = time.monotonic() + max(1.0, float(timeout))
     while time.monotonic() < deadline:
         try:
-            st = str(driver.execute_script(script) or "no_modal")
+            res = driver.execute_script(script, needle)
         except Exception:
             return False
+        st = str((res or {}).get("status") or "no_modal") if isinstance(res, dict) else str(res or "no_modal")
         if st == "ready":
+            if isinstance(res, dict) and not res.get("selected") and res.get("el") is not None:
+                el = res["el"]
+                try:
+                    el.click()
+                except Exception:
+                    try:
+                        driver.execute_script("arguments[0].click();", el)
+                    except Exception:
+                        pass
             time.sleep(0.35)
             return True
         if st == "no_modal":
             return False
         time.sleep(0.5)
+    return False
+
+
+def _attach_end_frame_to_flow_composer(
+    driver: Any,
+    image_path: Path,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> bool:
+    """
+    Attach the same redesigned image to the 'Kết thúc' (End frame) slot in Video 'frames' mode:
+      1. Primary (zero duplicate upload): click 'Kết thúc' -> pick existing image from modal -> click 'Thêm vào câu lệnh'.
+      2. Fallback (only if modal didn't fill 'Kết thúc'): dismiss overlays -> ONE CDP drop targeting 'end_frame'.
+    """
+    log_cb = log_cb or (lambda _m: None)
+    if not _has_empty_end_frame_slot(driver):
+        return True
+
+    img = Path(image_path).resolve()
+    before_count = _count_composer_attached_images(driver)
+
+    def _wait_end_attached(timeout: float) -> bool:
+        deadline = time.monotonic() + max(1.0, float(timeout))
+        while time.monotonic() < deadline:
+            if _count_composer_attached_images(driver) > before_count or not _has_empty_end_frame_slot(driver):
+                time.sleep(0.35)
+                return True
+            time.sleep(0.35)
+        return False
+
+    # Primary: pick already-uploaded image from the 'Kết thúc' modal (no duplicate upload)
+    if _click_composer_end_frame_slot(driver):
+        time.sleep(0.5)
+        if _wait_modal_top_item_ready_and_select(driver, timeout=12.0, preferred_name=img.stem):
+            if _click_add_to_prompt_in_modal(driver):
+                if _wait_end_attached(10.0):
+                    log_cb(f"🖼 Đã gắn ảnh vào khung 'Kết thúc' (từ thư viện dự án): {img.name}")
+                    return True
+
+    # Fallback: close modal and try ONE CDP drop targeting the 'Kết thúc' slot
+    _dismiss_flow_overlays(driver)
+    time.sleep(0.3)
+    if not _has_empty_end_frame_slot(driver):
+        return True
+
+    _status, dispatched = _drop_image_onto_flow_prompt_box(
+        driver,
+        img,
+        log_cb=log_cb,
+        target_slot="end_frame",
+    )
+    if dispatched:
+        deadline = time.monotonic() + 35.0
+        chip_seen_at: Optional[float] = None
+        while time.monotonic() < deadline:
+            state = _inspect_composer_upload_state(driver)
+            loaded = int(state.get("loaded_imgs") or 0)
+            uploading = bool(state.get("uploading"))
+            if loaded > before_count or not _has_empty_end_frame_slot(driver):
+                if not uploading:
+                    log_cb(f"🖼 Đã thả ảnh vào khung 'Kết thúc' (CDP drop): {img.name}")
+                    time.sleep(0.35)
+                    return True
+                if chip_seen_at is None:
+                    chip_seen_at = time.monotonic()
+                elif time.monotonic() - chip_seen_at >= 10.0:
+                    return True
+            time.sleep(0.45)
+        log_cb(f"⚠ Đã thả ảnh '{img.name}' vào khung 'Kết thúc' nhưng quá thời gian chờ hoàn tất (không gửi trùng).")
+        return False
+
     return False
 
 
@@ -846,7 +1040,7 @@ def _attach_via_frames_modal_once(
     if not uploaded:
         return False
 
-    if not _wait_modal_top_item_ready_and_select(driver, timeout=30.0):
+    if not _wait_modal_top_item_ready_and_select(driver, timeout=30.0, preferred_name=img.stem):
         # Modal may have auto-attached directly without waiting on the list
         return _wait_flow_prompt_box_upload_complete(driver, baseline_count, timeout=15.0)
 
@@ -862,6 +1056,7 @@ def _attach_image_to_flow_composer(
     image_path: Path,
     *,
     mode: str = "frames",
+    include_end_frame: bool = True,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> bool:
     """
@@ -871,6 +1066,8 @@ def _attach_image_to_flow_composer(
       2. Controlled fallback ONLY when dragEnter did NOT produce flow-prompt-box-drop-zone (nothing uploaded):
          - For mode='frames': open 'Bắt đầu' modal, upload ONCE, wait for item ready, click 'Thêm vào câu lệnh'.
          - For mode='image' when CDP is unavailable: single HTML5 DataTransfer fallback.
+      3. In mode='frames' with include_end_frame=True: also attach the same image to the 'Kết thúc' slot
+         so the generated video forms a seamless loop.
     """
     log_cb = log_cb or (lambda _m: None)
     img = Path(image_path).resolve()
@@ -880,32 +1077,42 @@ def _attach_image_to_flow_composer(
     _clear_composer_attached_images(driver)
     baseline_count = _count_composer_attached_images(driver)
 
+    start_attached = False
     status, dispatched = _drop_image_onto_flow_prompt_box(driver, img, log_cb=log_cb)
     if dispatched:
         ok = _wait_flow_prompt_box_upload_complete(driver, baseline_count, timeout=35.0)
         if ok:
             log_cb(f"🖼 Ảnh đã tải xong lên flow-prompt-box: {img.name}")
+            start_attached = True
         else:
             log_cb(f"⚠ Đã thả ảnh '{img.name}' nhưng quá thời gian chờ hoàn tất tải lên (không gửi trùng).")
-        return ok
-
-    # Nothing was uploaded via CDP yet — use controlled single-upload fallback
-    if mode == "frames":
+            return False
+    elif mode == "frames":
         log_cb(f"ℹ Không thấy drop zone CDP ({status}) — thử đính kèm 1 lần qua khung 'Bắt đầu'...")
         if _attach_via_frames_modal_once(driver, img, baseline_count, log_cb=log_cb):
-            return True
-        _dismiss_flow_overlays(driver)
-        return False
-
-    if status == "no_cdp":
+            start_attached = True
+        else:
+            _dismiss_flow_overlays(driver)
+            return False
+    elif status == "no_cdp":
         if _attach_via_datatransfer(driver, img):
             if _wait_flow_prompt_box_upload_complete(driver, baseline_count, timeout=20.0):
                 log_cb(f"🖼 Đã đính kèm ảnh (DataTransfer): {img.name}")
-                return True
+                start_attached = True
     else:
         log_cb(f"⚠ Không tìm thấy vùng thả ảnh '{_FLOW_DROP_ZONE_SEL}' ({status}) cho chế độ {mode}.")
+        return False
 
-    return False
+    if not start_attached:
+        return False
+
+    if mode == "frames" and include_end_frame:
+        end_ok = _attach_end_frame_to_flow_composer(driver, img, log_cb=log_cb)
+        if not end_ok and _has_empty_end_frame_slot(driver):
+            log_cb(f"⚠ Không gắn được ảnh vào khung 'Kết thúc': {img.name}")
+            return False
+
+    return True
 
 
 def _is_flow_settings_panel_open(driver: Any) -> bool:
@@ -1081,30 +1288,140 @@ def _fill_flow_prosemirror_prompt(driver: Any, prompt_text: str) -> bool:
     return bool(fill_flow_prompt(driver, text))
 
 
-def _submit_flow_prompt_button(driver: Any, timeout: float = 15.0) -> bool:
-    """Wait up to timeout for flow-generate-icon-button button[type='submit'] to become enabled and click it."""
+def _locate_flow_submit_button(driver: Any) -> tuple[str, Any, Optional[tuple[int, int]]]:
+    """
+    Locate Flow's submit button in priority order:
+      1. flow-base-prompt-box flow-generate-icon-button button[type="submit"]
+      2. flow-prompt-box / flow-base-prompt-box flow-generate-icon-button button
+      3. Visible submit/generate/arrow_forward button (or bottom-rightmost enabled action button) in flow-prompt-box
+
+    Returns (state, web_element, (cx, cy)) where state is 'ready' | 'disabled' | 'hidden' | 'missing'.
+    """
+    script = """
+        const isVis = el => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const isDisabled = el => Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
+        const info = el => {
+            const r = el.getBoundingClientRect();
+            return {
+                state: !isVis(el) ? 'hidden' : (isDisabled(el) ? 'disabled' : 'ready'),
+                el,
+                x: Math.round(r.left + r.width / 2),
+                y: Math.round(r.top + r.height / 2),
+            };
+        };
+
+        // 1. Primary phoma selector
+        let btn = document.querySelector('flow-base-prompt-box flow-generate-icon-button button[type="submit"]');
+        if (btn) return info(btn);
+
+        // 2. Broader flow-generate-icon-button selector
+        btn = document.querySelector('flow-prompt-box flow-generate-icon-button button, flow-base-prompt-box flow-generate-icon-button button, flow-generate-icon-button button');
+        if (btn) return info(btn);
+
+        // 3. Inside flow-prompt-box / flow-base-prompt-box
+        const root = document.querySelector('flow-prompt-box, flow-base-prompt-box');
+        if (!root) return { state: 'missing', el: null, x: null, y: null };
+
+        const allBtns = Array.from(root.querySelectorAll('button, [role="button"]')).filter(b => isVis(b));
+        const rejected = /(settings|tune|cài đặt|mute|volume|sound|âm thanh|mic|voice|close|remove|delete|clear|xóa|xoá|swap|hoán đổi|bắt đầu|kết thúc|\\bstart\\b|\\bend\\b|\\+)/i;
+        const preferred = allBtns.find(b => {
+            if (b.getAttribute('type') === 'submit') return true;
+            const label = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
+            return /(generate|create|send|submit|tạo|gửi|arrow_forward)/.test(label);
+        });
+        if (preferred) return info(preferred);
+
+        const fallbackBtns = allBtns.filter(b => {
+            if (isDisabled(b)) return false;
+            const label = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).replace(/\\s+/g, ' ').trim();
+            if (rejected.test(label)) return false;
+            if (/(720p|1080p|giây|sec|banana|veo|imagen|\\bx[1-4]\\b)/i.test(label)) return false;
+            return true;
+        });
+        if (fallbackBtns.length) {
+            fallbackBtns.sort((a, b) => {
+                const ra = a.getBoundingClientRect();
+                const rb = b.getBoundingClientRect();
+                return (rb.bottom - ra.bottom) || (rb.right - ra.right);
+            });
+            return info(fallbackBtns[0]);
+        }
+        return { state: 'missing', el: null, x: null, y: null };
+    """
+    try:
+        res = driver.execute_script(script)
+    except Exception:
+        return "missing", None, None
+
+    if not isinstance(res, dict):
+        return "missing", None, None
+    state = str(res.get("state") or "missing")
+    el = res.get("el")
+    x, y = res.get("x"), res.get("y")
+    coords = (int(x), int(y)) if x is not None and y is not None else None
+    return state, el, coords
+
+
+def _did_flow_submit_take_effect(driver: Any, timeout: float = 2.5) -> bool:
+    """Confirm submit worked: composer editor cleared OR submit button became disabled/hidden."""
     check_js = """
-        const btn = document.querySelector('flow-base-prompt-box flow-generate-icon-button button[type="submit"]');
-        if (!btn) return { state: 'missing' };
-        const r = btn.getBoundingClientRect();
-        if (r.width <= 0 || r.height <= 0) return { state: 'hidden' };
-        const disabled = Boolean(btn.disabled || btn.getAttribute('aria-disabled') === 'true');
-        if (disabled) return { state: 'disabled' };
-        btn.scrollIntoView({block: 'center'});
-        btn.click();
-        return { state: 'clicked' };
+        const isVis = el => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        let editor = document.querySelector('flow-base-prompt-box flow-rich-text-editor .ProseMirror[contenteditable="true"]');
+        if (!editor) {
+            const cands = Array.from(document.querySelectorAll('textarea, [contenteditable="true"][role="textbox"], [contenteditable="true"]'))
+                .filter(el => !el.closest('aside, nav, header') && isVis(el));
+            editor = cands[cands.length - 1] || null;
+        }
+        const txt = editor ? String((editor.value !== undefined ? editor.value : editor.textContent) || '').trim() : '';
+        if (editor && txt.length === 0) return true;
+
+        const btn = document.querySelector('flow-base-prompt-box flow-generate-icon-button button[type="submit"], flow-generate-icon-button button');
+        if (btn) {
+            if (!isVis(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true') return true;
+        }
+        return false;
+    """
+    deadline = time.monotonic() + max(0.2, float(timeout))
+    while time.monotonic() < deadline:
+        try:
+            if bool(driver.execute_script(check_js)):
+                return True
+        except Exception:
+            return False
+        time.sleep(0.2)
+    return False
+
+
+def _submit_flow_prompt_button(driver: Any, timeout: float = 15.0) -> bool:
+    """
+    Wait up to timeout for Flow's submit button to become enabled, then trigger trusted clicks
+    and verify submission took effect (never double-submitting once composer clears or button disables):
+      1. Real WebElement btn.click()
+      2. ActionChains move_to_element + click
+      3. CDP Input.dispatchMouseEvent (mouseMoved -> mousePressed -> mouseReleased)
+      4. JS arguments[0].click()
+      5. Focus ProseMirror + Keys.ENTER
     """
     deadline = time.monotonic() + max(0.5, float(timeout))
     saw_btn = False
+    btn_el: Any = None
+    coords: Optional[tuple[int, int]] = None
+
     while time.monotonic() < deadline:
-        try:
-            res = driver.execute_script(check_js)
-        except Exception:
+        state, el, xy = _locate_flow_submit_button(driver)
+        if state == "ready" and el is not None:
+            btn_el = el
+            coords = xy
             break
-        state = str((res or {}).get("state") or "missing") if isinstance(res, dict) else "missing"
-        if state == "clicked":
-            return True
-        if state == "disabled":
+        if state in ("disabled", "hidden"):
             saw_btn = True
             time.sleep(0.35)
             continue
@@ -1112,9 +1429,82 @@ def _submit_flow_prompt_button(driver: Any, timeout: float = 15.0) -> bool:
             return bool(submit_flow_prompt(driver))
         time.sleep(0.25)
 
-    if saw_btn:
-        return False
-    return bool(submit_flow_prompt(driver))
+    if btn_el is None:
+        return False if saw_btn else bool(submit_flow_prompt(driver))
+
+    try:
+        driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", btn_el)
+    except Exception:
+        pass
+
+    # 1. Real WebElement click (matches phoma's Puppeteer c.click())
+    try:
+        btn_el.click()
+        if _did_flow_submit_take_effect(driver, timeout=2.5):
+            return True
+    except Exception:
+        pass
+
+    # Re-locate in case Angular re-rendered the button
+    state2, el2, xy2 = _locate_flow_submit_button(driver)
+    if state2 == "ready" and el2 is not None:
+        btn_el, coords = el2, xy2
+
+    # 2. ActionChains real pointer move + click
+    try:
+        from selenium.webdriver.common.action_chains import ActionChains
+
+        ActionChains(driver).move_to_element(btn_el).pause(0.1).click(btn_el).perform()
+        if _did_flow_submit_take_effect(driver, timeout=2.5):
+            return True
+    except Exception:
+        pass
+
+    # 3. CDP Input.dispatchMouseEvent at button center
+    if hasattr(driver, "execute_cdp_cmd") and coords is not None:
+        cx, cy = coords
+        try:
+            driver.execute_cdp_cmd(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseMoved", "x": cx, "y": cy, "button": "none", "clickCount": 0},
+            )
+            driver.execute_cdp_cmd(
+                "Input.dispatchMouseEvent",
+                {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1},
+            )
+            driver.execute_cdp_cmd(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1},
+            )
+            if _did_flow_submit_take_effect(driver, timeout=2.5):
+                return True
+        except Exception:
+            pass
+
+    # 4. JS click fallback
+    try:
+        driver.execute_script("arguments[0].click();", btn_el)
+        if _did_flow_submit_take_effect(driver, timeout=2.0):
+            return True
+    except Exception:
+        pass
+
+    # 5. Final fallback: focus ProseMirror and press Enter
+    try:
+        from selenium.webdriver.common.keys import Keys
+
+        editor = driver.execute_script(
+            "return document.querySelector('flow-base-prompt-box flow-rich-text-editor .ProseMirror[contenteditable=\"true\"]');"
+        )
+        if editor is not None:
+            editor.click()
+            editor.send_keys(Keys.ENTER)
+            if _did_flow_submit_take_effect(driver, timeout=2.0):
+                return True
+    except Exception:
+        pass
+
+    return False
 
 
 def _select_flow_any_model(driver: Any, desired_model: str) -> str:

@@ -1182,13 +1182,16 @@ class TestPlaylistAI(unittest.TestCase):
         self.assertEqual(res_bot["selection_label"], "Kết quả tìm kiếm đầu tiên")
 
     def test_attach_image_to_flow_composer_frames_interceptor_and_datatransfer(self):
-        from playlist_ai.providers.veo_flow_provider import _attach_image_to_flow_composer
+        from playlist_ai.providers.veo_flow_provider import (
+            _attach_end_frame_to_flow_composer,
+            _attach_image_to_flow_composer,
+        )
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             img = Path(tmp_dir) / "thumb.png"
             img.write_bytes(b"p" * 4096)
 
-            # 1. Primary CDP drop dispatches ONCE, waits for flow-prompt-box image, NEVER opens 'Bắt đầu' modal
+            # 1. Primary CDP drop attaches 'Bắt đầu' ONCE, then 'Kết thúc' picks from modal (zero duplicate upload)
             mock_driver = MagicMock()
             mock_driver.execute_script.side_effect = [
                 {"x": 500, "y": 700},  # flow-prompt-box rect
@@ -1197,10 +1200,14 @@ class TestPlaylistAI(unittest.TestCase):
 
             with (
                 patch("playlist_ai.providers.veo_flow_provider._clear_composer_attached_images", return_value=0),
-                patch("playlist_ai.providers.veo_flow_provider._count_composer_attached_images", return_value=0),
+                patch("playlist_ai.providers.veo_flow_provider._count_composer_attached_images", side_effect=[0, 1, 2]),
                 patch("playlist_ai.providers.veo_flow_provider._wait_flow_prompt_box_upload_complete", return_value=True) as mock_wait,
                 patch("playlist_ai.providers.veo_flow_provider._click_composer_image_slot") as mock_slot,
                 patch("playlist_ai.providers.veo_flow_provider._attach_via_frames_modal_once") as mock_modal,
+                patch("playlist_ai.providers.veo_flow_provider._has_empty_end_frame_slot", side_effect=[True, False]),
+                patch("playlist_ai.providers.veo_flow_provider._click_composer_end_frame_slot", return_value=True) as mock_end_slot,
+                patch("playlist_ai.providers.veo_flow_provider._wait_modal_top_item_ready_and_select", return_value=True) as mock_end_sel,
+                patch("playlist_ai.providers.veo_flow_provider._click_add_to_prompt_in_modal", return_value=True) as mock_end_add,
                 patch("playlist_ai.providers.veo_flow_provider.time.sleep", return_value=None),
             ):
                 ok = _attach_image_to_flow_composer(mock_driver, img, mode="frames")
@@ -1214,8 +1221,33 @@ class TestPlaylistAI(unittest.TestCase):
                 mock_wait.assert_called_once()
                 mock_slot.assert_not_called()
                 mock_modal.assert_not_called()
+                mock_end_slot.assert_called_once()
+                mock_end_sel.assert_called_once()
+                self.assertEqual(mock_end_sel.call_args.kwargs.get("preferred_name"), img.stem)
+                mock_end_add.assert_called_once()
 
-            # 2. When CDP drop WAS dispatched but upload times out -> returns False WITHOUT re-uploading
+            # 2. When 'Kết thúc' modal fails, fallback dismisses overlays and runs 1 CDP drop targeting end_frame
+            mock_driver_end_fb = MagicMock()
+            with (
+                patch("playlist_ai.providers.veo_flow_provider._has_empty_end_frame_slot", side_effect=[True, True, False]),
+                patch("playlist_ai.providers.veo_flow_provider._count_composer_attached_images", return_value=1),
+                patch("playlist_ai.providers.veo_flow_provider._click_composer_end_frame_slot", return_value=True),
+                patch("playlist_ai.providers.veo_flow_provider._wait_modal_top_item_ready_and_select", return_value=False),
+                patch("playlist_ai.providers.veo_flow_provider._dismiss_flow_overlays") as mock_dismiss_end,
+                patch("playlist_ai.providers.veo_flow_provider._drop_image_onto_flow_prompt_box", return_value=("dropped", True)) as mock_drop_end,
+                patch(
+                    "playlist_ai.providers.veo_flow_provider._inspect_composer_upload_state",
+                    return_value={"loaded_imgs": 2, "uploading": False},
+                ),
+                patch("playlist_ai.providers.veo_flow_provider.time.sleep", return_value=None),
+            ):
+                ok_end = _attach_end_frame_to_flow_composer(mock_driver_end_fb, img)
+                self.assertTrue(ok_end)
+                mock_dismiss_end.assert_called_once()
+                mock_drop_end.assert_called_once()
+                self.assertEqual(mock_drop_end.call_args.kwargs.get("target_slot"), "end_frame")
+
+            # 3. When CDP drop WAS dispatched but upload times out -> returns False WITHOUT re-uploading or opening modal
             mock_driver2 = MagicMock()
             mock_driver2.execute_script.side_effect = [
                 {"x": 500, "y": 700},
@@ -1227,6 +1259,7 @@ class TestPlaylistAI(unittest.TestCase):
                 patch("playlist_ai.providers.veo_flow_provider._wait_flow_prompt_box_upload_complete", return_value=False) as mock_wait2,
                 patch("playlist_ai.providers.veo_flow_provider._attach_via_frames_modal_once") as mock_modal2,
                 patch("playlist_ai.providers.veo_flow_provider._attach_via_datatransfer") as mock_dt2,
+                patch("playlist_ai.providers.veo_flow_provider._attach_end_frame_to_flow_composer") as mock_end2,
                 patch("playlist_ai.providers.veo_flow_provider.time.sleep", return_value=None),
             ):
                 ok2 = _attach_image_to_flow_composer(mock_driver2, img, mode="frames")
@@ -1238,9 +1271,10 @@ class TestPlaylistAI(unittest.TestCase):
                 mock_wait2.assert_called_once()
                 mock_modal2.assert_not_called()
                 mock_dt2.assert_not_called()
+                mock_end2.assert_not_called()
 
-            # 3. When CDP dragEnter does NOT show flow-prompt-box-drop-zone in frames mode:
-            #    fallback opens 'Bắt đầu', uploads once, waits for item ready, and clicks 'Thêm vào câu lệnh'.
+            # 4. When CDP dragEnter does NOT show flow-prompt-box-drop-zone in frames mode:
+            #    fallback opens 'Bắt đầu', uploads once, waits for item ready, clicks 'Thêm vào câu lệnh', then attaches 'Kết thúc'.
             mock_driver3 = MagicMock()
             fake_input = MagicMock()
             with (
@@ -1255,6 +1289,7 @@ class TestPlaylistAI(unittest.TestCase):
                 patch("playlist_ai.providers.veo_flow_provider._wait_modal_top_item_ready_and_select", return_value=True) as mock_sel,
                 patch("playlist_ai.providers.veo_flow_provider._click_add_to_prompt_in_modal", return_value=True) as mock_add,
                 patch("playlist_ai.providers.veo_flow_provider._wait_flow_prompt_box_upload_complete", return_value=True),
+                patch("playlist_ai.providers.veo_flow_provider._attach_end_frame_to_flow_composer", return_value=True) as mock_end3,
                 patch("playlist_ai.providers.veo_flow_provider._dismiss_flow_overlays"),
                 patch("playlist_ai.providers.veo_flow_provider.time.sleep", return_value=None),
             ):
@@ -1266,6 +1301,7 @@ class TestPlaylistAI(unittest.TestCase):
                 mock_restore.assert_called_once()
                 mock_sel.assert_called_once()
                 mock_add.assert_called_once()
+                mock_end3.assert_called_once()
 
     def test_fill_flow_prosemirror_prompt_multiline_and_submit_waits_enabled(self):
         from selenium.webdriver.common.keys import Keys
@@ -1304,17 +1340,72 @@ class TestPlaylistAI(unittest.TestCase):
         self.assertIn(Keys.ENTER, send_args)
         self.assertIn("line 2", send_args)
 
-        # 2. Submit button waits until enabled before succeeding
+        # 2. Submit button waits while disabled, then clicks real WebElement and verifies effect
         mock_driver_sub = MagicMock()
-        mock_driver_sub.execute_script.side_effect = [
-            {"state": "disabled"},
-            {"state": "disabled"},
-            {"state": "clicked"},
-        ]
-        with patch("playlist_ai.providers.veo_flow_provider.time.sleep", return_value=None):
+        mock_btn = MagicMock()
+        with (
+            patch(
+                "playlist_ai.providers.veo_flow_provider._locate_flow_submit_button",
+                side_effect=[
+                    ("disabled", mock_btn, (900, 750)),
+                    ("disabled", mock_btn, (900, 750)),
+                    ("ready", mock_btn, (900, 750)),
+                ],
+            ) as mock_loc,
+            patch("playlist_ai.providers.veo_flow_provider._did_flow_submit_take_effect", return_value=True) as mock_eff,
+            patch("playlist_ai.providers.veo_flow_provider.time.sleep", return_value=None),
+        ):
             ok_sub = _submit_flow_prompt_button(mock_driver_sub, timeout=5.0)
         self.assertTrue(ok_sub)
-        self.assertEqual(mock_driver_sub.execute_script.call_count, 3)
+        self.assertEqual(mock_loc.call_count, 3)
+        mock_btn.click.assert_called_once()
+        mock_eff.assert_called_once()
+
+    def test_submit_flow_prompt_button_escalation_and_failure(self):
+        from playlist_ai.providers.veo_flow_provider import _submit_flow_prompt_button
+
+        # 1. Escalates to ActionChains -> CDP mouse event when earlier clicks do not take effect
+        mock_driver = MagicMock()
+        mock_btn = MagicMock()
+        chain_instance = MagicMock()
+        chain_instance.move_to_element.return_value = chain_instance
+        chain_instance.pause.return_value = chain_instance
+        chain_instance.click.return_value = chain_instance
+        chain_instance.perform.return_value = None
+
+        with (
+            patch("playlist_ai.providers.veo_flow_provider._locate_flow_submit_button", return_value=("ready", mock_btn, (880, 740))),
+            patch("playlist_ai.providers.veo_flow_provider._did_flow_submit_take_effect", side_effect=[False, False, True]) as mock_eff,
+            patch("selenium.webdriver.common.action_chains.ActionChains", return_value=chain_instance),
+            patch("playlist_ai.providers.veo_flow_provider.time.sleep", return_value=None),
+        ):
+            ok = _submit_flow_prompt_button(mock_driver, timeout=5.0)
+
+        self.assertTrue(ok)
+        mock_btn.click.assert_called_once()
+        chain_instance.perform.assert_called_once()
+        cdp_mouse = [c.args[1]["type"] for c in mock_driver.execute_cdp_cmd.call_args_list]
+        self.assertEqual(cdp_mouse, ["mouseMoved", "mousePressed", "mouseReleased"])
+        self.assertEqual(mock_eff.call_count, 3)
+
+        # 2. Returns False when no click method takes effect (never silently succeeds)
+        mock_driver_fail = MagicMock()
+        mock_btn_fail = MagicMock()
+        mock_editor_fail = MagicMock()
+        mock_driver_fail.execute_script.side_effect = [
+            None,             # scrollIntoView
+            None,             # JS click
+            mock_editor_fail, # find ProseMirror for Enter fallback
+        ]
+        with (
+            patch("playlist_ai.providers.veo_flow_provider._locate_flow_submit_button", return_value=("ready", mock_btn_fail, (880, 740))),
+            patch("playlist_ai.providers.veo_flow_provider._did_flow_submit_take_effect", return_value=False),
+            patch("selenium.webdriver.common.action_chains.ActionChains", return_value=chain_instance),
+            patch("playlist_ai.providers.veo_flow_provider.time.sleep", return_value=None),
+        ):
+            ok_fail = _submit_flow_prompt_button(mock_driver_fail, timeout=5.0)
+        self.assertFalse(ok_fail)
+        mock_editor_fail.send_keys.assert_called_once()
 
     def test_veo_flow_provider_redesign_image_nano_banana_3(self):
         from auth.veo_flow_auth import VeoFlowAccountStore
