@@ -820,11 +820,12 @@ class TestPlaylistAI(unittest.TestCase):
                 patch("playlist_ai.providers.veo_flow_provider.wait_for_veo_flow_login", return_value=(True, "u@gmail.com", "OK")),
                 patch("playlist_ai.providers.veo_flow_provider.ensure_flow_project_workspace", return_value=True),
                 patch("playlist_ai.providers.veo_flow_provider._has_new_project_button", return_value=False),
-                patch("playlist_ai.providers.veo_flow_provider.apply_flow_settings", side_effect=fake_apply),
+                patch("playlist_ai.providers.veo_flow_provider._apply_flow_video_settings", side_effect=fake_apply),
                 patch("playlist_ai.providers.veo_flow_provider._attach_image_to_flow_composer", return_value=True) as mock_attach,
                 patch("playlist_ai.providers.veo_flow_provider._fill_flow_prosemirror_prompt", return_value=True),
                 patch("playlist_ai.providers.veo_flow_provider._submit_flow_prompt_button", return_value=True),
                 patch("playlist_ai.providers.veo_flow_provider._wait_composer_cleared", return_value=True),
+                patch("playlist_ai.providers.veo_flow_provider._snapshot_flow_failed_card_signatures", return_value=[]),
                 patch("playlist_ai.providers.veo_flow_provider.check_flow_page_errors", return_value=("", "")),
                 patch("playlist_ai.providers.veo_flow_provider.count_flow_failed_cards", return_value=(0, "")),
                 patch("playlist_ai.providers.veo_flow_provider.snapshot_flow_videos", side_effect=[[], [], [{"index": 0, "kind": "tile", "key": "tile_1", "img_src": "https://cdn/t1.jpg"}]]),
@@ -849,11 +850,12 @@ class TestPlaylistAI(unittest.TestCase):
                 patch("playlist_ai.providers.veo_flow_provider.detect_veo_browser", return_value=("chrome", root / "chrome.exe")),
                 patch("playlist_ai.providers.veo_flow_provider._has_new_project_button", return_value=False),
                 patch("playlist_ai.providers.veo_flow_provider.ensure_flow_project_workspace", return_value=True),
-                patch("playlist_ai.providers.veo_flow_provider.apply_flow_settings", side_effect=fake_apply),
+                patch("playlist_ai.providers.veo_flow_provider._apply_flow_video_settings", side_effect=fake_apply),
                 patch("playlist_ai.providers.veo_flow_provider._attach_image_to_flow_composer", return_value=True) as mock_attach_2,
                 patch("playlist_ai.providers.veo_flow_provider._fill_flow_prosemirror_prompt", return_value=True),
                 patch("playlist_ai.providers.veo_flow_provider._submit_flow_prompt_button", return_value=True),
                 patch("playlist_ai.providers.veo_flow_provider._wait_composer_cleared", return_value=True),
+                patch("playlist_ai.providers.veo_flow_provider._snapshot_flow_failed_card_signatures", return_value=[]),
                 patch("playlist_ai.providers.veo_flow_provider.check_flow_page_errors", return_value=("", "")),
                 patch("playlist_ai.providers.veo_flow_provider.snapshot_flow_videos", side_effect=[[], [{"index": 0, "kind": "tile", "key": "tile_2", "img_src": "https://cdn/t2.jpg"}]]),
                 patch("playlist_ai.providers.veo_flow_provider.download_flow_video_1080p", side_effect=fake_dl),
@@ -927,10 +929,11 @@ class TestPlaylistAI(unittest.TestCase):
                 patch("playlist_ai.providers.veo_flow_provider.ensure_flow_project_workspace", return_value=True),
                 patch("playlist_ai.providers.veo_flow_provider._has_new_project_button", return_value=False),
                 patch("playlist_ai.providers.veo_flow_provider._dismiss_flow_dialogs"),
-                patch("playlist_ai.providers.veo_flow_provider.apply_flow_settings", side_effect=fake_apply),
+                patch("playlist_ai.providers.veo_flow_provider._apply_flow_video_settings", side_effect=fake_apply),
                 patch("playlist_ai.providers.veo_flow_provider._fill_flow_prosemirror_prompt", return_value=True),
-                patch("playlist_ai.providers.veo_flow_provider._submit_flow_prompt_button", side_effect=lambda _drv, timeout=15.0: fake_submit(_drv)),
+                patch("playlist_ai.providers.veo_flow_provider._submit_flow_prompt_button", side_effect=lambda _drv, timeout=15.0, **_kw: fake_submit(_drv)),
                 patch("playlist_ai.providers.veo_flow_provider._wait_composer_cleared", return_value=True),
+                patch("playlist_ai.providers.veo_flow_provider._snapshot_flow_failed_card_signatures", return_value=[]),
                 patch("playlist_ai.providers.veo_flow_provider.check_flow_page_errors", side_effect=fake_check),
                 patch("playlist_ai.providers.veo_flow_provider.count_flow_failed_cards", return_value=(0, "")),
                 patch("playlist_ai.providers.veo_flow_provider.snapshot_flow_videos", side_effect=fake_snapshot),
@@ -1344,6 +1347,8 @@ class TestPlaylistAI(unittest.TestCase):
         mock_driver_sub = MagicMock()
         mock_btn = MagicMock()
         with (
+            patch("playlist_ai.providers.veo_flow_provider._is_flow_settings_panel_open", return_value=False),
+            patch("playlist_ai.providers.veo_flow_provider._capture_flow_pre_submit_counts", return_value={"busy_cards": 0, "media_cards": 0, "failed_cards": 0}),
             patch(
                 "playlist_ai.providers.veo_flow_provider._locate_flow_submit_button",
                 side_effect=[
@@ -1364,48 +1369,161 @@ class TestPlaylistAI(unittest.TestCase):
     def test_submit_flow_prompt_button_escalation_and_failure(self):
         from playlist_ai.providers.veo_flow_provider import _submit_flow_prompt_button
 
-        # 1. Escalates to ActionChains -> CDP mouse event when earlier clicks do not take effect
-        mock_driver = MagicMock()
-        mock_btn = MagicMock()
         chain_instance = MagicMock()
         chain_instance.move_to_element.return_value = chain_instance
         chain_instance.pause.return_value = chain_instance
         chain_instance.click.return_value = chain_instance
         chain_instance.perform.return_value = None
 
+        # 1. Single click with persistent composer (_did_flow_submit_take_effect=False):
+        #    btn_el.click() called EXACTLY ONCE, NO ActionChains/CDP/JS second click!
+        mock_driver_ok = MagicMock()
+        mock_btn_ok = MagicMock()
         with (
-            patch("playlist_ai.providers.veo_flow_provider._locate_flow_submit_button", return_value=("ready", mock_btn, (880, 740))),
-            patch("playlist_ai.providers.veo_flow_provider._did_flow_submit_take_effect", side_effect=[False, False, True]) as mock_eff,
+            patch("playlist_ai.providers.veo_flow_provider._is_flow_settings_panel_open", return_value=False),
+            patch("playlist_ai.providers.veo_flow_provider._capture_flow_pre_submit_counts", return_value={"busy_cards": 0, "media_cards": 1, "failed_cards": 0}),
+            patch("playlist_ai.providers.veo_flow_provider._locate_flow_submit_button", return_value=("ready", mock_btn_ok, (880, 740))),
+            patch("playlist_ai.providers.veo_flow_provider._did_flow_submit_take_effect", return_value=False) as mock_eff_ok,
             patch("selenium.webdriver.common.action_chains.ActionChains", return_value=chain_instance),
             patch("playlist_ai.providers.veo_flow_provider.time.sleep", return_value=None),
         ):
-            ok = _submit_flow_prompt_button(mock_driver, timeout=5.0)
+            ok_single = _submit_flow_prompt_button(mock_driver_ok, timeout=5.0, had_attached_image=True)
+        self.assertTrue(ok_single)
+        mock_btn_ok.click.assert_called_once()
+        chain_instance.perform.assert_not_called()
+        mock_driver_ok.execute_cdp_cmd.assert_not_called()
+        mock_eff_ok.assert_called_once()
 
-        self.assertTrue(ok)
-        mock_btn.click.assert_called_once()
-        chain_instance.perform.assert_called_once()
-        cdp_mouse = [c.args[1]["type"] for c in mock_driver.execute_cdp_cmd.call_args_list]
-        self.assertEqual(cdp_mouse, ["mouseMoved", "mousePressed", "mouseReleased"])
-        self.assertEqual(mock_eff.call_count, 3)
-
-        # 2. Returns False when no click method takes effect (never silently succeeds)
-        mock_driver_fail = MagicMock()
-        mock_btn_fail = MagicMock()
-        mock_editor_fail = MagicMock()
-        mock_driver_fail.execute_script.side_effect = [
-            None,             # scrollIntoView
-            None,             # JS click
-            mock_editor_fail, # find ProseMirror for Enter fallback
-        ]
+        # 2. If btn_el.click() raises -> escalates to ActionChains ONCE
+        mock_driver_ac = MagicMock()
+        mock_btn_ac = MagicMock()
+        mock_btn_ac.click.side_effect = RuntimeError("intercepted")
         with (
-            patch("playlist_ai.providers.veo_flow_provider._locate_flow_submit_button", return_value=("ready", mock_btn_fail, (880, 740))),
-            patch("playlist_ai.providers.veo_flow_provider._did_flow_submit_take_effect", return_value=False),
+            patch("playlist_ai.providers.veo_flow_provider._is_flow_settings_panel_open", return_value=False),
+            patch("playlist_ai.providers.veo_flow_provider._capture_flow_pre_submit_counts", return_value={"busy_cards": 0, "media_cards": 0, "failed_cards": 0}),
+            patch("playlist_ai.providers.veo_flow_provider._locate_flow_submit_button", return_value=("ready", mock_btn_ac, (880, 740))),
+            patch("playlist_ai.providers.veo_flow_provider._did_flow_submit_take_effect", return_value=True),
             patch("selenium.webdriver.common.action_chains.ActionChains", return_value=chain_instance),
+            patch("playlist_ai.providers.veo_flow_provider.time.sleep", return_value=None),
+        ):
+            ok_ac = _submit_flow_prompt_button(mock_driver_ac, timeout=5.0)
+        self.assertTrue(ok_ac)
+        chain_instance.perform.assert_called_once()
+        mock_driver_ac.execute_cdp_cmd.assert_not_called()
+
+        # 3. If both btn_el.click() and ActionChains raise -> escalates to CDP mouse click ONCE
+        mock_driver_cdp = MagicMock()
+        mock_btn_cdp = MagicMock()
+        mock_btn_cdp.click.side_effect = RuntimeError("intercepted")
+        chain_fail = MagicMock()
+        chain_fail.move_to_element.return_value = chain_fail
+        chain_fail.pause.return_value = chain_fail
+        chain_fail.click.return_value = chain_fail
+        chain_fail.perform.side_effect = RuntimeError("action failed")
+        with (
+            patch("playlist_ai.providers.veo_flow_provider._is_flow_settings_panel_open", return_value=False),
+            patch("playlist_ai.providers.veo_flow_provider._capture_flow_pre_submit_counts", return_value={"busy_cards": 0, "media_cards": 0, "failed_cards": 0}),
+            patch("playlist_ai.providers.veo_flow_provider._locate_flow_submit_button", return_value=("ready", mock_btn_cdp, (880, 740))),
+            patch("playlist_ai.providers.veo_flow_provider._did_flow_submit_take_effect", return_value=True),
+            patch("selenium.webdriver.common.action_chains.ActionChains", return_value=chain_fail),
+            patch("playlist_ai.providers.veo_flow_provider.time.sleep", return_value=None),
+        ):
+            ok_cdp = _submit_flow_prompt_button(mock_driver_cdp, timeout=5.0)
+        self.assertTrue(ok_cdp)
+        cdp_mouse = [c.args[1]["type"] for c in mock_driver_cdp.execute_cdp_cmd.call_args_list]
+        self.assertEqual(cdp_mouse, ["mouseMoved", "mousePressed", "mouseReleased"])
+
+        # 4. If ALL click methods raise (element, ActionChains, CDP, JS) -> returns False
+        mock_driver_fail = MagicMock()
+        mock_driver_fail.execute_cdp_cmd.side_effect = RuntimeError("cdp failed")
+        mock_driver_fail.execute_script.side_effect = [None, RuntimeError("js failed")]
+        mock_btn_fail = MagicMock()
+        mock_btn_fail.click.side_effect = RuntimeError("click failed")
+        with (
+            patch("playlist_ai.providers.veo_flow_provider._is_flow_settings_panel_open", return_value=False),
+            patch("playlist_ai.providers.veo_flow_provider._capture_flow_pre_submit_counts", return_value={"busy_cards": 0, "media_cards": 0, "failed_cards": 0}),
+            patch("playlist_ai.providers.veo_flow_provider._locate_flow_submit_button", return_value=("ready", mock_btn_fail, (880, 740))),
+            patch("playlist_ai.providers.veo_flow_provider._did_flow_submit_take_effect", return_value=False) as mock_eff_fail,
+            patch("selenium.webdriver.common.action_chains.ActionChains", return_value=chain_fail),
             patch("playlist_ai.providers.veo_flow_provider.time.sleep", return_value=None),
         ):
             ok_fail = _submit_flow_prompt_button(mock_driver_fail, timeout=5.0)
         self.assertFalse(ok_fail)
-        mock_editor_fail.send_keys.assert_called_once()
+        mock_eff_fail.assert_not_called()
+
+    def test_save_image_bytes_as_png_rejects_html_and_prominent_person_fails_fast(self):
+        from PySide6.QtCore import QBuffer, QByteArray, QIODevice
+        from PySide6.QtGui import QColor, QImage
+        from auth.veo_flow_auth import VeoFlowAccountStore
+        from playlist_ai.providers.veo_flow_provider import VeoFlowProvider, _save_image_bytes_as_png
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+
+            # 1. HTML login redirect (> 4KB) must NEVER be saved as a corrupt .png
+            bad_dest = root / "bad.png"
+            html_bytes = (b"<!DOCTYPE html><html><body>Sign in</body></html>" * 120)
+            self.assertIsNone(_save_image_bytes_as_png(html_bytes, bad_dest))
+            self.assertFalse(bad_dest.exists())
+
+            # Valid PNG (>= 64x64, non-trivial size) saves properly
+            qimg = QImage(160, 120, QImage.Format.Format_RGB32)
+            for y in range(120):
+                for x in range(160):
+                    qimg.setPixelColor(x, y, QColor((x * 7 + y * 3) % 256, (x * 11 + y * 5) % 256, (x * 13 + y * 17) % 256))
+            ba = QByteArray()
+            buf = QBuffer(ba)
+            buf.open(QIODevice.OpenModeFlag.WriteOnly)
+            qimg.save(buf, "PNG")
+            good_dest = root / "good.png"
+            saved_good = _save_image_bytes_as_png(bytes(ba.data()), good_dest)
+            self.assertIsNotNone(saved_good)
+            self.assertTrue(good_dest.is_file())
+
+            # 2. Prominent-person blocked card fails THAT track fast (no F5 retry, no account exhaustion)
+            store = VeoFlowAccountStore(root / "veo_accounts.json", profiles_dir=root / "profiles")
+            acc = store.import_from_json('[{"name": "SID", "value": "abc", "domain": ".google.com"}]', default_name="Veo 1")
+            prov = VeoFlowProvider(model="Veo 3.1 - Lite [Lower Priority]", resolution="720p", store=store)
+            mock_driver = MagicMock()
+            blocked_card = (
+                "txt:200:khong thanh cong",
+                "policy",
+                "Không thành công This result was blocked because it may include a prominent person.",
+            )
+            thumb = root / "output" / "Celebrity.png"
+            thumb.parent.mkdir(parents=True, exist_ok=True)
+            thumb.write_bytes(bytes(ba.data()))
+
+            with (
+                patch("playlist_ai.providers.veo_flow_provider.detect_veo_browser", return_value=("chrome", root / "chrome.exe")),
+                patch("playlist_ai.providers.veo_flow_provider.create_veo_flow_chrome_driver", return_value=mock_driver),
+                patch("playlist_ai.providers.veo_flow_provider.inject_veo_flow_cookies"),
+                patch("playlist_ai.providers.veo_flow_provider.wait_for_veo_flow_login", return_value=(True, "u@gmail.com", "OK")),
+                patch("playlist_ai.providers.veo_flow_provider.ensure_flow_project_workspace", return_value=True),
+                patch("playlist_ai.providers.veo_flow_provider._has_new_project_button", return_value=False),
+                patch("playlist_ai.providers.veo_flow_provider._apply_flow_video_settings", return_value={"model": "Veo 3.1 - Lite [Lower Priority]"}),
+                patch("playlist_ai.providers.veo_flow_provider._attach_image_to_flow_composer", return_value=True),
+                patch("playlist_ai.providers.veo_flow_provider._fill_flow_prosemirror_prompt", return_value=True),
+                patch("playlist_ai.providers.veo_flow_provider._submit_flow_prompt_button", return_value=True),
+                patch("playlist_ai.providers.veo_flow_provider._wait_composer_cleared", return_value=True),
+                patch("playlist_ai.providers.veo_flow_provider.count_flow_failed_cards", return_value=(0, "")),
+                patch("playlist_ai.providers.veo_flow_provider.snapshot_flow_videos", return_value=[]),
+                patch(
+                    "playlist_ai.providers.veo_flow_provider._snapshot_flow_failed_card_signatures",
+                    side_effect=[[], [], [blocked_card]],
+                ),
+                patch("playlist_ai.providers.veo_flow_provider.check_flow_page_errors", return_value=("", "")),
+                patch("playlist_ai.providers.veo_flow_provider.recover_flow_workspace_via_f5") as mock_f5,
+                patch("playlist_ai.providers.veo_flow_provider.time.sleep", return_value=None),
+            ):
+                with self.assertRaises(ProviderError) as ctx:
+                    prov.image_to_video(thumb, "Visualizer", output_path=root / "output" / "Celebrity.mp4")
+
+            self.assertIn("prominent person", str(ctx.exception).lower())
+            mock_f5.assert_not_called()
+            self.assertNotIn(acc.account_id, prov._exhausted_account_ids)
+            self.assertIn(blocked_card[0], prov._known_blocked_card_sigs)
+            prov.close()
 
     def test_veo_flow_provider_redesign_image_nano_banana_3(self):
         from auth.veo_flow_auth import VeoFlowAccountStore

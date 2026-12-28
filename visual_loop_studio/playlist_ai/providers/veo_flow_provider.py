@@ -152,7 +152,7 @@ def _confirm_flow_image_crop_if_needed(driver: Any) -> bool:
 
 
 def _clear_composer_attached_images(driver: Any) -> int:
-    """Remove stale attached images/chips strictly inside flow-prompt-box (never touching gallery/sidebar)."""
+    """Remove stale attached images/chips strictly inside flow-prompt-box (handles Flow's persistent composer)."""
     script = """
         const isSidebar = el => !!el.closest('aside, nav, header, .settings-content, flow-prompt-box-settings');
         const isVis = el => {
@@ -179,29 +179,56 @@ def _clear_composer_attached_images(driver: Any) -> int:
             }
         }
         if (!container) return 0;
-        let removed = 0;
-        const removeBtns = Array.from(container.querySelectorAll('button, [role="button"]')).filter(b => {
-            if (isSidebar(b) || !isVis(b) || b.disabled) return false;
-            const txt = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).replace(/\\s+/g, ' ').trim().toLowerCase();
-            if (!/(close|remove|delete|clear|xóa|xoá|bỏ|gỡ)/.test(txt)) return false;
-            let p = b.parentElement;
-            for (let i = 0; i < 4 && p && p !== container.parentElement; i++) {
-                if (p.querySelector('img')) return true;
-                p = p.parentElement;
-            }
-            return false;
+        const hasImgs = Array.from(container.querySelectorAll('img')).some(im => {
+            if (!isVis(im)) return false;
+            const r = im.getBoundingClientRect();
+            const alt = (im.getAttribute('alt') || '').toLowerCase();
+            return r.width >= 24 && r.height >= 24 && !alt.includes('avatar') && !alt.includes('profile');
         });
-        for (const btn of removeBtns) {
-            try { btn.click(); removed++; } catch (e) {}
-        }
-        return removed;
+        if (!hasImgs) return [];
+
+        const cRect = container.getBoundingClientRect();
+        const isExcluded = b => {
+            if (b.closest('flow-generate-icon-button') || b.classList.contains('settings-trigger-button')) return true;
+            const txt = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).replace(/\\s+/g, ' ').trim().toLowerCase();
+            if (/(settings|tune|cài đặt|bắt đầu|kết thúc|\\bstart\\b|\\bend\\b|swap|hoán đổi|mute|volume|sound|âm thanh|mic|voice|add|thêm|upload|tải lên|banana|veo|imagen|720p|1080p|giây|\\bx[1-4]\\b)/.test(txt)) return true;
+            if (txt === '+') return true;
+            return false;
+        };
+        const iconText = el => Array.from(el.querySelectorAll('mat-icon, .mat-icon, .google-symbols, .material-symbols-outlined, .material-icons'))
+            .map(n => (n.innerText || n.textContent || '').trim().toLowerCase())
+            .join(' ');
+        const matched = Array.from(container.querySelectorAll('button, [role="button"]')).filter(b => {
+            if (isSidebar(b) || !isVis(b) || b.disabled || isExcluded(b)) return false;
+            const txt = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + iconText(b)).replace(/\\s+/g, ' ').trim().toLowerCase();
+            if (/(close|remove|delete|clear|cancel|xóa|xoá|bỏ|gỡ|×|✕|✖)/.test(txt)) return true;
+            // Fallback: unlabeled icon-only top-right close button inside flow-prompt-box
+            const r = b.getBoundingClientRect();
+            const isSmall = r.width <= 40 && r.height <= 40;
+            const isTopRight = r.right >= cRect.right - 56 && r.top <= cRect.top + 56;
+            const hasIcon = Boolean(b.querySelector('svg, mat-icon, .mat-icon, .google-symbols'));
+            return isSmall && isTopRight && hasIcon && txt.length <= 2;
+        });
+        return matched;
     """
     try:
-        res = driver.execute_script(script)
-        count = int(res or 0)
-        if count > 0:
+        btns = driver.execute_script(script)
+        if not isinstance(btns, list) or not btns:
+            return 0
+        removed = 0
+        for btn in btns:
+            try:
+                btn.click()
+                removed += 1
+            except Exception:
+                try:
+                    driver.execute_script("arguments[0].click();", btn)
+                    removed += 1
+                except Exception:
+                    pass
+        if removed > 0:
             time.sleep(0.35)
-        return count
+        return removed
     except Exception:
         return 0
 
@@ -1137,7 +1164,7 @@ def _is_flow_settings_panel_open(driver: Any) -> bool:
 def _open_flow_settings_panel(driver: Any) -> bool:
     if _is_flow_settings_panel_open(driver):
         return True
-    open_js = """
+    find_btn_js = """
         const isVis = el => {
             if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
             const r = el.getBoundingClientRect();
@@ -1146,13 +1173,17 @@ def _open_flow_settings_panel(driver: Any) -> bool:
         const btn = document.querySelector('flow-base-prompt-box button.settings-trigger-button');
         if (isVis(btn)) {
             btn.scrollIntoView({block: 'center'});
-            btn.click();
-            return true;
+            return btn;
         }
-        return false;
+        return null;
     """
     try:
-        if driver.execute_script(open_js):
+        btn = driver.execute_script(find_btn_js)
+        if btn is not None:
+            try:
+                btn.click()
+            except Exception:
+                driver.execute_script("arguments[0].click();", btn)
             deadline = time.monotonic() + 10.0
             while time.monotonic() < deadline:
                 if _is_flow_settings_panel_open(driver):
@@ -1366,14 +1397,74 @@ def _locate_flow_submit_button(driver: Any) -> tuple[str, Any, Optional[tuple[in
     return state, el, coords
 
 
-def _did_flow_submit_take_effect(driver: Any, timeout: float = 2.5) -> bool:
-    """Confirm submit worked: composer editor cleared OR submit button became disabled/hidden."""
-    check_js = """
+def _capture_flow_pre_submit_counts(driver: Any) -> dict[str, int]:
+    """Snapshot <main> busy/media/failed card counts immediately before clicking submit."""
+    script = """
         const isVis = el => {
             if (!el) return false;
             const r = el.getBoundingClientRect();
             return r.width > 0 && r.height > 0;
         };
+        const isIgnored = el => !!el.closest('aside, nav, header, .settings-content, flow-prompt-box, flow-base-prompt-box, flow-prompt-box-settings');
+        const main = document.querySelector('main') || document.body;
+        if (!main) return { busy_cards: 0, media_cards: 0, failed_cards: 0 };
+
+        const busyEls = Array.from(main.querySelectorAll('mat-spinner, mat-progress-spinner, mat-progress-bar, [role="progressbar"]'))
+            .filter(el => isVis(el) && !isIgnored(el));
+        const pctMatches = (String(main.innerText || '').match(/\\b\\d{1,3}\\s*%/g) || []).length;
+        const busyCards = Math.max(busyEls.length, pctMatches);
+
+        const mediaCards = Array.from(main.querySelectorAll('video, img')).filter(el => {
+            if (!isVis(el) || isIgnored(el)) return false;
+            const r = el.getBoundingClientRect();
+            return r.width >= 100 && r.height >= 60;
+        }).length;
+
+        const failedText = String(main.innerText || '').toLowerCase();
+        const failedMatches = (failedText.match(/không thành công|this result was blocked|tạo thất bại|failed to generate|hoạt động bất thường|unusual activity/g) || []).length;
+
+        return { busy_cards: busyCards, media_cards: mediaCards, failed_cards: failedMatches };
+    """
+    try:
+        res = driver.execute_script(script)
+        if isinstance(res, dict):
+            return {
+                "busy_cards": max(0, int(res.get("busy_cards") or 0)),
+                "media_cards": max(0, int(res.get("media_cards") or 0)),
+                "failed_cards": max(0, int(res.get("failed_cards") or 0)),
+            }
+    except Exception:
+        pass
+    return {"busy_cards": 0, "media_cards": 0, "failed_cards": 0}
+
+
+def _did_flow_submit_take_effect(
+    driver: Any,
+    timeout: float = 12.0,
+    had_attached_image: bool = False,
+    before_counts: Optional[dict[str, int]] = None,
+) -> bool:
+    """
+    Confirm submit took effect by comparing against pre-submit counts:
+      1. Composer editor text cleared
+      2. Submit button disabled or hidden
+      3. Attached image chips inside flow-prompt-box cleared (when had_attached_image=True)
+      4. busy_cards / media_cards / failed_cards increased vs before_counts
+      5. A visible alert/toast appeared
+    """
+    base = before_counts or {"busy_cards": 0, "media_cards": 0, "failed_cards": 0}
+    check_js = """
+        const hadImg = Boolean(arguments[0]);
+        const beforeBusy = Number(arguments[1] || 0);
+        const beforeMedia = Number(arguments[2] || 0);
+        const beforeFailed = Number(arguments[3] || 0);
+        const isVis = el => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const isIgnored = el => !!el.closest('aside, nav, header, .settings-content, flow-prompt-box, flow-base-prompt-box, flow-prompt-box-settings');
+
         let editor = document.querySelector('flow-base-prompt-box flow-rich-text-editor .ProseMirror[contenteditable="true"]');
         if (!editor) {
             const cands = Array.from(document.querySelectorAll('textarea, [contenteditable="true"][role="textbox"], [contenteditable="true"]'))
@@ -1384,32 +1475,85 @@ def _did_flow_submit_take_effect(driver: Any, timeout: float = 2.5) -> bool:
         if (editor && txt.length === 0) return true;
 
         const btn = document.querySelector('flow-base-prompt-box flow-generate-icon-button button[type="submit"], flow-generate-icon-button button');
-        if (btn) {
-            if (!isVis(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true') return true;
+        if (btn && (!isVis(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true')) {
+            return true;
         }
+
+        if (hadImg) {
+            const box = document.querySelector('flow-prompt-box');
+            if (isVis(box)) {
+                const loadedImgs = Array.from(box.querySelectorAll('img')).filter(im => {
+                    if (!isVis(im)) return false;
+                    const r = im.getBoundingClientRect();
+                    const alt = (im.getAttribute('alt') || '').toLowerCase();
+                    return r.width >= 24 && r.height >= 24 && im.complete && im.naturalWidth > 0 && !alt.includes('avatar') && !alt.includes('profile');
+                });
+                if (loadedImgs.length === 0) return true;
+            }
+        }
+
+        const main = document.querySelector('main') || document.body;
+        if (main) {
+            const busyEls = Array.from(main.querySelectorAll('mat-spinner, mat-progress-spinner, mat-progress-bar, [role="progressbar"]'))
+                .filter(el => isVis(el) && !isIgnored(el)).length;
+            const pctMatches = (String(main.innerText || '').match(/\\b\\d{1,3}\\s*%/g) || []).length;
+            const curBusy = Math.max(busyEls, pctMatches);
+            if (curBusy > beforeBusy) return true;
+
+            const curMedia = Array.from(main.querySelectorAll('video, img')).filter(el => {
+                if (!isVis(el) || isIgnored(el)) return false;
+                const r = el.getBoundingClientRect();
+                return r.width >= 100 && r.height >= 60;
+            }).length;
+            if (curMedia > beforeMedia) return true;
+
+            const failedText = String(main.innerText || '').toLowerCase();
+            const curFailed = (failedText.match(/không thành công|this result was blocked|tạo thất bại|failed to generate|hoạt động bất thường|unusual activity/g) || []).length;
+            if (curFailed > beforeFailed) return true;
+        }
+
+        const alertVis = Array.from(document.querySelectorAll('[role="alert"], mat-snack-bar-container, .mdc-snackbar, [data-sonner-toast]'))
+            .some(el => isVis(el) && String(el.innerText || '').trim().length > 0);
+        if (alertVis) return true;
+
         return false;
     """
     deadline = time.monotonic() + max(0.2, float(timeout))
     while time.monotonic() < deadline:
         try:
-            if bool(driver.execute_script(check_js)):
+            if bool(
+                driver.execute_script(
+                    check_js,
+                    bool(had_attached_image),
+                    int(base.get("busy_cards") or 0),
+                    int(base.get("media_cards") or 0),
+                    int(base.get("failed_cards") or 0),
+                )
+            ):
                 return True
         except Exception:
             return False
-        time.sleep(0.2)
+        time.sleep(0.25)
     return False
 
 
-def _submit_flow_prompt_button(driver: Any, timeout: float = 15.0) -> bool:
+def _submit_flow_prompt_button(
+    driver: Any,
+    timeout: float = 15.0,
+    had_attached_image: bool = False,
+) -> bool:
     """
-    Wait up to timeout for Flow's submit button to become enabled, then trigger trusted clicks
-    and verify submission took effect (never double-submitting once composer clears or button disables):
-      1. Real WebElement btn.click()
-      2. ActionChains move_to_element + click
-      3. CDP Input.dispatchMouseEvent (mouseMoved -> mousePressed -> mouseReleased)
-      4. JS arguments[0].click()
-      5. Focus ProseMirror + Keys.ENTER
+    Wait up to timeout for Flow's submit button to become enabled, then deliver EXACTLY ONE click
+    (matching phoma: once one click succeeds without raising an exception, NEVER click a second time,
+    because Flow keeps the prompt text, chip, and enabled button visible while cards generate):
+      - Call btn_el.click(). ONLY if it raises (intercepted / not delivered), fall back to
+        ActionChains, then CDP mouse event, then JS click.
+      - Wait up to 12s in _did_flow_submit_take_effect so the new generating card mounts cleanly.
+      - Return False only if every click attempt raised an exception or the button stayed disabled/missing.
     """
+    if _is_flow_settings_panel_open(driver):
+        _close_settings_popover(driver)
+
     deadline = time.monotonic() + max(0.5, float(timeout))
     saw_btn = False
     btn_el: Any = None
@@ -1437,74 +1581,56 @@ def _submit_flow_prompt_button(driver: Any, timeout: float = 15.0) -> bool:
     except Exception:
         pass
 
-    # 1. Real WebElement click (matches phoma's Puppeteer c.click())
+    before_counts = _capture_flow_pre_submit_counts(driver)
+
+    def _cdp_mouse_click(target_xy: tuple[int, int]) -> None:
+        cx, cy = target_xy
+        driver.execute_cdp_cmd(
+            "Input.dispatchMouseEvent",
+            {"type": "mouseMoved", "x": cx, "y": cy, "button": "none", "clickCount": 0},
+        )
+        driver.execute_cdp_cmd(
+            "Input.dispatchMouseEvent",
+            {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1},
+        )
+        driver.execute_cdp_cmd(
+            "Input.dispatchMouseEvent",
+            {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1},
+        )
+
+    # Deliver EXACTLY ONE click (escalate ONLY if the previous call raised an exception)
+    delivered_via = ""
     try:
         btn_el.click()
-        if _did_flow_submit_take_effect(driver, timeout=2.5):
-            return True
+        delivered_via = "element"
     except Exception:
-        pass
-
-    # Re-locate in case Angular re-rendered the button
-    state2, el2, xy2 = _locate_flow_submit_button(driver)
-    if state2 == "ready" and el2 is not None:
-        btn_el, coords = el2, xy2
-
-    # 2. ActionChains real pointer move + click
-    try:
-        from selenium.webdriver.common.action_chains import ActionChains
-
-        ActionChains(driver).move_to_element(btn_el).pause(0.1).click(btn_el).perform()
-        if _did_flow_submit_take_effect(driver, timeout=2.5):
-            return True
-    except Exception:
-        pass
-
-    # 3. CDP Input.dispatchMouseEvent at button center
-    if hasattr(driver, "execute_cdp_cmd") and coords is not None:
-        cx, cy = coords
         try:
-            driver.execute_cdp_cmd(
-                "Input.dispatchMouseEvent",
-                {"type": "mouseMoved", "x": cx, "y": cy, "button": "none", "clickCount": 0},
-            )
-            driver.execute_cdp_cmd(
-                "Input.dispatchMouseEvent",
-                {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1},
-            )
-            driver.execute_cdp_cmd(
-                "Input.dispatchMouseEvent",
-                {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1},
-            )
-            if _did_flow_submit_take_effect(driver, timeout=2.5):
-                return True
+            from selenium.webdriver.common.action_chains import ActionChains
+
+            ActionChains(driver).move_to_element(btn_el).pause(0.1).click(btn_el).perform()
+            delivered_via = "action_chains"
         except Exception:
-            pass
+            if hasattr(driver, "execute_cdp_cmd") and coords is not None:
+                try:
+                    _cdp_mouse_click(coords)
+                    delivered_via = "cdp"
+                except Exception:
+                    pass
+            if not delivered_via:
+                try:
+                    driver.execute_script("arguments[0].click();", btn_el)
+                    delivered_via = "js"
+                except Exception:
+                    return False
 
-    # 4. JS click fallback
-    try:
-        driver.execute_script("arguments[0].click();", btn_el)
-        if _did_flow_submit_take_effect(driver, timeout=2.0):
-            return True
-    except Exception:
-        pass
-
-    # 5. Final fallback: focus ProseMirror and press Enter
-    try:
-        from selenium.webdriver.common.keys import Keys
-
-        editor = driver.execute_script(
-            "return document.querySelector('flow-base-prompt-box flow-rich-text-editor .ProseMirror[contenteditable=\"true\"]');"
-        )
-        if editor is not None:
-            editor.click()
-            editor.send_keys(Keys.ENTER)
-            if _did_flow_submit_take_effect(driver, timeout=2.0):
-                return True
-    except Exception:
-        pass
-
-    return False
+    # Wait for the new generating card to mount, but NEVER click submit a second time
+    _did_flow_submit_take_effect(
+        driver,
+        timeout=12.0,
+        had_attached_image=had_attached_image,
+        before_counts=before_counts,
+    )
+    return True
 
 
 def _select_flow_any_model(driver: Any, desired_model: str) -> str:
@@ -1723,6 +1849,14 @@ def _close_settings_popover(driver: Any) -> None:
             }
         """)
         if _is_flow_settings_panel_open(driver):
+            try:
+                from selenium.webdriver.common.keys import Keys
+
+                driver.switch_to.active_element.send_keys(Keys.ESCAPE)
+                time.sleep(0.2)
+            except Exception:
+                pass
+        if _is_flow_settings_panel_open(driver):
             driver.execute_script("""
                 const isVis = (el) => {
                     if (!el || el.disabled) return false;
@@ -1741,6 +1875,165 @@ def _close_settings_popover(driver: Any) -> None:
     except Exception:
         pass
     time.sleep(0.25)
+
+
+def _select_flow_settings_dropdown_option(
+    driver: Any,
+    match_tokens: tuple[str, ...],
+    option_labels: tuple[str, ...],
+) -> str:
+    """Open a dropdown inside flow-prompt-box-settings whose current label matches match_tokens, then pick option_labels."""
+    open_js = """
+        const tokens = (arguments[0] || []).map(s => String(s || '').toLowerCase());
+        const opts = (arguments[1] || []).map(s => String(s || '').toLowerCase());
+        const isVis = el => {
+            if (!el || el.disabled) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const root = Array.from(document.querySelectorAll('flow-prompt-box-settings, .settings-content')).find(isVis) || document;
+        const triggers = Array.from(root.querySelectorAll('button, [role="combobox"], [role="button"]')).filter(isVis);
+        const btn = triggers.find(b => {
+            const t = (b.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+            if (/banana|veo|imagen/i.test(t)) return false;
+            return tokens.some(tok => tok && t.includes(tok));
+        });
+        if (!btn) return '';
+        const cur = (btn.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+        const already = opts.find(o => o && cur.includes(o));
+        if (already) return 'already:' + already;
+        btn.scrollIntoView({block: 'center'});
+        btn.click();
+        return 'opened';
+    """
+    try:
+        state = str(driver.execute_script(open_js, list(match_tokens), list(option_labels)) or "")
+    except Exception:
+        return ""
+    if state.startswith("already:"):
+        return state.split(":", 1)[1]
+    if state == "opened":
+        time.sleep(0.35)
+        picked, _ = _click_menu_option(driver, option_labels)
+        if not picked:
+            picked = _click_exact_option(driver, option_labels)
+        return picked or option_labels[0]
+    return ""
+
+
+def _read_flow_settings_trigger_label(driver: Any) -> str:
+    script = """
+        const isVis = el => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const trig = document.querySelector('flow-base-prompt-box button.settings-trigger-button');
+        if (isVis(trig)) return String(trig.innerText || trig.textContent || '').replace(/\\s+/g, ' ').trim();
+        return '';
+    """
+    try:
+        return str(driver.execute_script(script) or "")
+    except Exception:
+        return ""
+
+
+def _apply_flow_video_settings(
+    driver: Any,
+    flow_settings: VeoFlowSettings,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> dict[str, Any]:
+    """
+    Configure Flow popover for Video generation using phoma's flow-prompt-box-settings selectors
+    so transitioning from Stage 1 (Nano Banana 3 Image) back to Stage 2 (Video -> Khung hình) always works.
+    """
+    log_cb = log_cb or (lambda _m: None)
+    applied: dict[str, Any] = {}
+
+    # Clear stale composer image chips before switching from Image -> Video mode
+    _clear_composer_attached_images(driver)
+
+    if not _open_flow_settings_panel(driver):
+        log_cb("⚠ Không mở được bảng cài đặt flow-prompt-box-settings — thử apply_flow_settings...")
+        return apply_flow_settings(driver, flow_settings, log_cb=log_cb)
+
+    # 1. Mode: Video
+    res_mode = _click_flow_toggle_option(driver, ("chế độ", "mode"), ("video",))
+    if res_mode:
+        applied["type"] = res_mode
+        time.sleep(0.5)
+        if not _is_flow_settings_panel_open(driver):
+            _open_flow_settings_panel(driver)
+
+    # 2. Video type: Khung hình (frames) or Thành phần (ingredients)
+    mode_norm = str(flow_settings.mode or "frames").strip().lower()
+    if mode_norm == "frames":
+        type_targets = ("khung hình", "frames", "frame")
+    else:
+        type_targets = ("thành phần", "ingredients", "elements")
+    res_vtype = _click_flow_toggle_option(driver, ("loại video", "video type"), type_targets)
+    if not res_vtype:
+        res_vtype = _select_flow_settings_dropdown_option(
+            driver,
+            ("khung hình", "thành phần", "frames", "ingredients", "elements"),
+            type_targets,
+        )
+    if res_vtype:
+        applied["mode"] = res_vtype
+        time.sleep(0.3)
+
+    # 3. Aspect ratio: 16:9 / 9:16
+    ratio = str(flow_settings.aspect_ratio or "16:9").strip()
+    res_ar = _click_flow_toggle_option(driver, ("tỷ lệ khung hình", "tỉ lệ khung hình", "aspect ratio"), (ratio,))
+    if not res_ar:
+        res_ar = _select_flow_aspect_ratio_dropdown(driver, ratio)
+    if res_ar:
+        applied["aspect_ratio"] = res_ar
+        time.sleep(0.25)
+
+    # 4. Veo Model
+    if flow_settings.model:
+        chosen_model = _select_flow_any_model(driver, flow_settings.model)
+        if chosen_model:
+            applied["model"] = chosen_model
+        if not _is_flow_settings_panel_open(driver):
+            _open_flow_settings_panel(driver)
+
+    # 5. Duration: 4 giây / 6 giây / 8 giây
+    dur = str(flow_settings.duration or "8 giây").strip()
+    dur_num = re.search(r"\d+", dur)
+    dur_targets = (dur.lower(), f"{dur_num.group(0)} giây", f"{dur_num.group(0)}s", f"{dur_num.group(0)} sec") if dur_num else (dur.lower(),)
+    res_dur = _click_flow_toggle_option(driver, ("thời lượng", "duration"), dur_targets)
+    if not res_dur:
+        res_dur = _select_flow_settings_dropdown_option(driver, ("giây", "sec", "duration"), dur_targets)
+    if res_dur:
+        applied["duration"] = res_dur
+        time.sleep(0.2)
+
+    # 6. Output count: x1
+    res_cnt = _click_flow_toggle_option(
+        driver,
+        ("số lượng kết quả đầu ra", "số lượng", "number of outputs", "outputs"),
+        ("x1",),
+    )
+    if res_cnt:
+        applied["outputs_per_prompt"] = "x1"
+        time.sleep(0.2)
+
+    _close_settings_popover(driver)
+
+    trig_label = _read_flow_settings_trigger_label(driver).lower()
+    if trig_label and any(tok in trig_label for tok in ("nano banana", "imagen", "hình ảnh")):
+        log_cb(f"⚠ Composer vẫn hiển thị chế độ ảnh ('{trig_label}') — chạy fallback apply_flow_settings...")
+        fb = apply_flow_settings(driver, flow_settings, log_cb=log_cb)
+        if fb:
+            return fb
+
+    if not applied:
+        return apply_flow_settings(driver, flow_settings, log_cb=log_cb)
+
+    log_cb(f"🎬 Đã áp dụng cấu hình video Flow: {applied}")
+    return applied
 
 
 def _apply_flow_image_settings(
@@ -1879,14 +2172,101 @@ def _find_downloaded_image_file(download_dir: Path, before_files: set[Path]) -> 
     return None
 
 
-def _save_image_bytes_as_png(raw_bytes: bytes, dest: Path) -> Path:
-    dest.parent.mkdir(parents=True, exist_ok=True)
+def _save_image_bytes_as_png(raw_bytes: bytes, dest: Path) -> Optional[Path]:
+    """Strictly validate image bytes with QImage (>= 64x64) before writing PNG (never saves HTML redirects)."""
+    if not raw_bytes or len(raw_bytes) < 512:
+        return None
     img = QImage()
-    if img.loadFromData(raw_bytes) and img.save(str(dest), "PNG"):
-        if dest.is_file() and dest.stat().st_size > 2048:
-            return dest
-    dest.write_bytes(raw_bytes)
-    return dest
+    if not img.loadFromData(raw_bytes) or img.isNull():
+        return None
+    if img.width() < 64 or img.height() < 64:
+        return None
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if img.save(str(dest), "PNG") and dest.is_file() and dest.stat().st_size > 2048:
+        return dest
+    return None
+
+
+def _extract_image_bytes_via_canvas(driver: Any, img_src: str) -> Optional[bytes]:
+    """Extract an already-loaded <img> (>= 128px) via offscreen canvas when same-origin/CORS allows."""
+    try:
+        b64_str = driver.execute_script("""
+            const target = String(arguments[0] || '').trim();
+            const isVis = el => { if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+            const imgs = Array.from(document.querySelectorAll('img')).filter(im => !im.closest('aside, nav, header, .settings-content, flow-prompt-box, flow-prompt-box-settings') && isVis(im));
+            const el = (target ? imgs.find(im => (im.currentSrc || im.src || '').trim() === target) : null);
+            if (!el || !el.complete || (el.naturalWidth || 0) < 128 || (el.naturalHeight || 0) < 64) return '';
+            const c = document.createElement('canvas');
+            c.width = el.naturalWidth;
+            c.height = el.naturalHeight;
+            const ctx = c.getContext('2d');
+            if (!ctx) return '';
+            ctx.drawImage(el, 0, 0);
+            return c.toDataURL('image/png');
+        """, img_src)
+        if isinstance(b64_str, str) and b64_str.startswith("data:image/") and "," in b64_str:
+            return base64.b64decode(b64_str.split(",", 1)[1])
+    except Exception:
+        pass
+    return None
+
+
+def _click_card_download_button(driver: Any, img_item: dict[str, Any]) -> bool:
+    """Click the direct Download button (⬇) inside Flow's card toolbar [ ⬇ | ↺ | 🗑 ]."""
+    script = """
+        const targetImg = String(arguments[0] || '').trim();
+        const targetCardId = String(arguments[1] || '').trim();
+        const isVis = el => {
+            if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const isSidebar = el => !!el.closest('aside, nav, header, .settings-content, flow-prompt-box, flow-prompt-box-settings');
+        let anchor = null;
+        if (targetImg) {
+            anchor = Array.from(document.querySelectorAll('img')).find(im => !isSidebar(im) && (im.currentSrc || im.src || '').trim() === targetImg) || null;
+        }
+        if (!anchor && targetCardId) {
+            anchor = Array.from(document.querySelectorAll('[data-media-id], [data-tile-id], [data-id], [data-item-id]'))
+                .find(el => !isSidebar(el) && (el.getAttribute('data-media-id') || el.getAttribute('data-tile-id') || el.getAttribute('data-id') || el.getAttribute('data-item-id') || '') === targetCardId) || null;
+        }
+        if (!anchor) return null;
+        const iconText = el => Array.from(el.querySelectorAll('mat-icon, .mat-icon, .google-symbols, .material-symbols-outlined, .material-icons'))
+            .map(n => (n.innerText || n.textContent || '').trim().toLowerCase())
+            .join(' ');
+        let container = anchor.parentElement;
+        for (let depth = 0; depth < 6 && container && !['MAIN', 'BODY'].includes(container.tagName); depth++) {
+            const btns = Array.from(container.querySelectorAll('button, [role="button"], a[download]')).filter(b => isVis(b) && !isSidebar(b));
+            const dlBtn = btns.find(b => {
+                const lbl = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
+                const ic = iconText(b);
+                return lbl.includes('tải xuống') || lbl.includes('download') || ic.includes('download') || ic.includes('file_download');
+            });
+            if (dlBtn) {
+                dlBtn.scrollIntoView({block: 'center'});
+                return dlBtn;
+            }
+            const bigImgs = Array.from(container.querySelectorAll('img')).filter(im => im.getBoundingClientRect().width >= 140);
+            if (bigImgs.length > 1) break;
+            container = container.parentElement;
+        }
+        return null;
+    """
+    try:
+        dl_btn = driver.execute_script(
+            script,
+            str(img_item.get("img_src") or img_item.get("src") or ""),
+            str(img_item.get("card_id") or ""),
+        )
+        if dl_btn is None:
+            return False
+        try:
+            dl_btn.click()
+        except Exception:
+            driver.execute_script("arguments[0].click();", dl_btn)
+        return True
+    except Exception:
+        return False
 
 
 def _download_flow_generated_image(
@@ -1898,7 +2278,14 @@ def _download_flow_generated_image(
     preferred_resolution: str = "2K",
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> Path:
-    """Download newly generated image from Google Flow (preferring 2K via menu, then HTTP/blob fallback) and save as PNG."""
+    """
+    Download newly generated image from Google Flow and save strictly as a valid PNG:
+      1. Direct card Download button (⬇) inside card toolbar
+      2. Authenticated browser fetch (credentials: 'include')
+      3. Offscreen canvas extraction
+      4. requests.Session with driver cookies
+      5. Context menu download fallback
+    """
     log_cb = log_cb or (lambda _m: None)
     dl_dir = Path(download_dir).resolve()
     dl_dir.mkdir(parents=True, exist_ok=True)
@@ -1914,6 +2301,77 @@ def _download_flow_generated_image(
         else ("1k", "kích thước gốc", "original", "2k")
     )
 
+    def _poll_dl_dir(wait_sec: float) -> Optional[Path]:
+        start_wait = time.monotonic()
+        while time.monotonic() - start_wait < wait_sec:
+            found = _find_downloaded_image_file(dl_dir, before_files)
+            if found is not None:
+                saved = _save_image_bytes_as_png(found.read_bytes(), dest)
+                try:
+                    found.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if saved is not None:
+                    return saved
+            time.sleep(0.45)
+        return None
+
+    # Method 1: Direct card Download button [ ⬇ | ↺ | 🗑 ]
+    if _click_card_download_button(driver, img_item):
+        time.sleep(0.45)
+        if _has_open_menu_overlay(driver):
+            _click_menu_option(driver, res_labels)
+        saved = _poll_dl_dir(12.0)
+        _dismiss_flow_overlays(driver)
+        if saved is not None:
+            log_cb(f"✔ Đã tải ảnh mới từ Flow (nút ⬇ {preferred_resolution}): {saved.name}")
+            return saved
+
+    # Method 2: Authenticated browser fetch (credentials: 'include')
+    if img_src.startswith("data:image/") and "," in img_src:
+        try:
+            saved = _save_image_bytes_as_png(base64.b64decode(img_src.split(",", 1)[1]), dest)
+            if saved is not None:
+                return saved
+        except Exception:
+            pass
+
+    if img_src:
+        raw_bytes = _browser_fetch_media_bytes(driver, img_src)
+        if raw_bytes:
+            saved = _save_image_bytes_as_png(raw_bytes, dest)
+            if saved is not None:
+                log_cb(f"✔ Đã tải ảnh mới từ Flow (browser fetch): {saved.name}")
+                return saved
+
+    # Method 3: Offscreen canvas extraction
+    if img_src:
+        raw_canvas = _extract_image_bytes_via_canvas(driver, img_src)
+        if raw_canvas:
+            saved = _save_image_bytes_as_png(raw_canvas, dest)
+            if saved is not None:
+                log_cb(f"✔ Đã tải ảnh mới từ Flow (canvas): {saved.name}")
+                return saved
+
+    # Method 4: Direct HTTP download with driver cookies (strictly validated)
+    if img_src.lower().startswith(("http://", "https://")):
+        try:
+            sess = requests.Session()
+            for c in (driver.get_cookies() or []):
+                if c.get("name"):
+                    sess.cookies.set(c["name"], c.get("value", ""), domain=c.get("domain"))
+            resp = sess.get(img_src, timeout=30)
+            resp.raise_for_status()
+            ctype = str(resp.headers.get("content-type") or "").lower()
+            if "text/html" not in ctype and len(resp.content) > 2048:
+                saved = _save_image_bytes_as_png(resp.content, dest)
+                if saved is not None:
+                    log_cb(f"✔ Đã tải ảnh mới từ Flow (URL): {saved.name}")
+                    return saved
+        except Exception:
+            pass
+
+    # Method 5: Context menu fallback
     opened_context_menu = False
     try:
         target_el = _locate_target_media_element(driver, img_item)
@@ -1957,54 +2415,83 @@ def _download_flow_generated_image(
             if dl_lbl:
                 time.sleep(0.45 if has_submenu else 0.35)
                 _click_menu_option(driver, res_labels)
-                start_wait = time.monotonic()
-                while time.monotonic() - start_wait < 15.0:
-                    found = _find_downloaded_image_file(dl_dir, before_files)
-                    if found is not None:
-                        saved = _save_image_bytes_as_png(found.read_bytes(), dest)
-                        try:
-                            found.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                        log_cb(f"✔ Đã tải ảnh mới từ Flow ({preferred_resolution}): {saved.name}")
-                        return saved
-                    time.sleep(0.5)
+                saved = _poll_dl_dir(12.0)
+                if saved is not None:
+                    log_cb(f"✔ Đã tải ảnh mới từ Flow ({preferred_resolution}): {saved.name}")
+                    return saved
     finally:
         if opened_context_menu:
             _dismiss_flow_overlays(driver)
 
-    # Fallback 1: Direct HTTP download with driver cookies
-    if img_src.lower().startswith(("http://", "https://")):
-        try:
-            sess = requests.Session()
-            for c in (driver.get_cookies() or []):
-                if c.get("name"):
-                    sess.cookies.set(c["name"], c.get("value", ""), domain=c.get("domain"))
-            resp = sess.get(img_src, timeout=30)
-            resp.raise_for_status()
-            if len(resp.content) > 2048:
-                saved = _save_image_bytes_as_png(resp.content, dest)
-                log_cb(f"✔ Đã tải ảnh mới từ Flow (URL): {saved.name}")
-                return saved
-        except Exception:
-            pass
+    raise ProviderError("Không thể tải ảnh mới hợp lệ (PNG) đã tạo từ Google Flow.")
 
-    # Fallback 2: data: URI or browser fetch/canvas read for blob: images
-    if img_src.startswith("data:image/") and "," in img_src:
-        try:
-            b64_data = img_src.split(",", 1)[1]
-            raw_bytes = base64.b64decode(b64_data)
-            if len(raw_bytes) > 2048:
-                return _save_image_bytes_as_png(raw_bytes, dest)
-        except Exception:
-            pass
 
-    if img_src:
-        raw_bytes = _browser_fetch_media_bytes(driver, img_src)
-        if raw_bytes:
-            return _save_image_bytes_as_png(raw_bytes, dest)
+_FLOW_POLICY_BLOCK_RE = re.compile(
+    r"this result was blocked|kết quả này đã bị chặn|bị chặn vì|prominent person|"
+    r"người nổi tiếng|public figure|celebrity|violat|policy|chính sách|safety|"
+    r"an toàn|inappropriate|không phù hợp|guideline|minor|child",
+    re.I,
+)
 
-    raise ProviderError("Không thể tải ảnh mới đã tạo từ Google Flow.")
+
+def _snapshot_flow_failed_card_signatures(driver: Any) -> list[tuple[str, str, str]]:
+    """
+    Scan visible failed/blocked cards inside <main> and return list of (sig, kind, snippet):
+      - kind == 'policy' for prominent-person / policy / safety blocks (never retry / never rotate!)
+      - kind == 'failed' for other transient generation failures
+    """
+    script = """
+        const isVis = el => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const isIgnored = el => !!el.closest('aside, nav, header, .settings-content, flow-prompt-box, flow-base-prompt-box, flow-prompt-box-settings');
+        const main = document.querySelector('main') || document.body;
+        if (!main) return [];
+        const errRe = /không thành công|this result was blocked|kết quả này đã bị chặn|bị chặn vì|prominent person|người nổi tiếng|public figure|celebrity|tạo thất bại|không thể tạo|không tạo được|failed to generate|unable to generate|couldn't generate|could not generate|something went wrong|đã xảy ra lỗi|hoạt động bất thường|unusual activity/i;
+        const nodes = Array.from(main.querySelectorAll('article, li, [data-media-id], [data-tile-id], [data-id], [data-item-id], div, section'))
+            .filter(el => {
+                if (!isVis(el) || isIgnored(el)) return false;
+                const r = el.getBoundingClientRect();
+                if (r.width < 120 || r.height < 60 || r.height > 650) return false;
+                const t = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                if (!t || t.length > 500) return false;
+                return errRe.test(t);
+            });
+        // Keep innermost matching card per error block so we don't duplicate parent wrappers
+        const innermost = nodes.filter(el => !nodes.some(other => other !== el && el.contains(other)));
+        return innermost.map((el, idx) => {
+            const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 260);
+            const cid = (
+                el.getAttribute('data-media-id') ||
+                el.getAttribute('data-tile-id') ||
+                el.getAttribute('data-id') ||
+                el.getAttribute('data-item-id') ||
+                ''
+            ).trim();
+            const r = el.getBoundingClientRect();
+            const sig = cid ? ('id:' + cid) : ('txt:' + Math.round(r.top / 40) + ':' + txt.slice(0, 120));
+            return { sig, text: txt, idx };
+        });
+    """
+    try:
+        rows = driver.execute_script(script)
+    except Exception:
+        return []
+    if not isinstance(rows, list):
+        return []
+    out: list[tuple[str, str, str]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        sig = str(row.get("sig") or "").strip()
+        txt = str(row.get("text") or "").strip()
+        if not sig or not txt:
+            continue
+        kind = "policy" if _FLOW_POLICY_BLOCK_RE.search(txt) else "failed"
+        out.append((sig, kind, txt[:180]))
+    return out
 
 
 class VeoFlowProvider(IProvider):
@@ -2060,6 +2547,7 @@ class VeoFlowProvider(IProvider):
 
         self._known_video_keys: set[str] = set()
         self._known_failed_cards: int = 0
+        self._known_blocked_card_sigs: set[str] = set()
         self._exhausted_account_ids: set[str] = set()
         self._placeholder_images: set[Path] = set()
         self._batch_started_at: float = 0.0
@@ -2185,6 +2673,8 @@ class VeoFlowProvider(IProvider):
                 for base_v in snapshot_flow_videos(self._driver):
                     self._known_video_keys.update(_video_item_identifiers(base_v))
                 self._known_failed_cards, _ = count_flow_failed_cards(self._driver)
+                for sig, _k, _sn in _snapshot_flow_failed_card_signatures(self._driver):
+                    self._known_blocked_card_sigs.add(sig)
             except Exception:
                 pass
 
@@ -2218,6 +2708,7 @@ class VeoFlowProvider(IProvider):
         self._applied_settings_key = None
         self._known_video_keys.clear()
         self._known_failed_cards = 0
+        self._known_blocked_card_sigs.clear()
         self._lower_priority_verified = False
         self._lower_priority_fallback_attempted = False
         self._logged_zero_credit_notice = False
@@ -2379,6 +2870,9 @@ class VeoFlowProvider(IProvider):
             for base_v in snapshot_flow_videos(driver):
                 self._known_video_keys.update(_video_item_identifiers(base_v))
             self._known_failed_cards, _ = count_flow_failed_cards(driver)
+            self._known_blocked_card_sigs = {
+                sig for sig, _k, _sn in _snapshot_flow_failed_card_signatures(driver)
+            }
             return driver
         except Exception:
             try:
@@ -2405,6 +2899,25 @@ class VeoFlowProvider(IProvider):
             ffprobe_path=self.ffprobe_path,
         )
 
+    def _snapshot_error_baselines(self, driver: Any) -> None:
+        self._known_failed_cards, _ = count_flow_failed_cards(driver)
+        for sig, _k, _sn in _snapshot_flow_failed_card_signatures(driver):
+            self._known_blocked_card_sigs.add(sig)
+
+    def _check_driver_errors(self, driver: Any) -> tuple[str, str]:
+        """Combine check_flow_page_errors with new blocked/prominent-person card detection."""
+        for sig, kind, snippet in _snapshot_flow_failed_card_signatures(driver):
+            if sig in self._known_blocked_card_sigs:
+                continue
+            self._known_blocked_card_sigs.add(sig)
+            if kind == "policy":
+                return (
+                    "policy",
+                    f"Google Flow chặn tạo kết quả (chính sách / gương mặt người nổi tiếng): {snippet}",
+                )
+            return ("unusual_activity", snippet)
+        return check_flow_page_errors(driver, known_failed_cards=self._known_failed_cards)
+
     def _ensure_settings_applied(
         self,
         driver: Any,
@@ -2417,7 +2930,7 @@ class VeoFlowProvider(IProvider):
         if not force and self._applied_settings_key == key:
             return {"model": self._effective_model}
 
-        applied = apply_flow_settings(
+        applied = _apply_flow_video_settings(
             driver,
             flow_settings,
             log_cb=lambda m: self._emit_progress(progress, 20, m),
@@ -2427,8 +2940,8 @@ class VeoFlowProvider(IProvider):
             and not is_lower_priority_veo_model(str((applied or {}).get("model") or ""))
         )
         if need_retry:
-            time.sleep(1.2)
-            applied = apply_flow_settings(
+            time.sleep(1.0)
+            applied = _apply_flow_video_settings(
                 driver,
                 flow_settings,
                 log_cb=lambda m: self._emit_progress(progress, 20, m),
@@ -2481,7 +2994,7 @@ class VeoFlowProvider(IProvider):
             f"{reason_msg} — chuyển sang {VEO_LOW_PRIORITY_FALLBACK_MODEL} (0 tín dụng)...",
         )
         fb_settings = self._build_flow_settings(VEO_LOW_PRIORITY_FALLBACK_MODEL, mode, aspect_ratio, duration)
-        applied_fb = apply_flow_settings(
+        applied_fb = _apply_flow_video_settings(
             driver,
             fb_settings,
             log_cb=lambda m: self._emit_progress(progress, 24, m),
@@ -2621,20 +3134,21 @@ class VeoFlowProvider(IProvider):
 
             self._ensure_image_settings_applied(driver, aspect_ratio, force=was_on_dashboard, progress=progress)
 
-            # Snapshot ALL existing <main> items AFTER upload and IMMEDIATELY BEFORE submit
-            # so the uploaded reference thumbnail card is NEVER mistaken for the generated output.
+            # Snapshot ALL existing <main> items & failed cards AFTER upload and IMMEDIATELY BEFORE submit
+            # so uploaded reference cards or old blocked cards are NEVER mistaken for new output/errors.
             for base_v in snapshot_flow_videos(driver):
                 self._known_video_keys.update(_video_item_identifiers(base_v))
+            self._snapshot_error_baselines(driver)
 
             self._emit_progress(progress, 26, f"Đang gửi prompt tạo ảnh mới ({self.image_model} • {self.image_resolution})...")
             if not _fill_flow_prosemirror_prompt(driver, clean_prompt):
                 raise ProviderError("Không thể điền prompt tạo ảnh mới trên Google Flow.")
             time.sleep(0.35)
-            if not _submit_flow_prompt_button(driver, timeout=15.0):
+            if not _submit_flow_prompt_button(driver, timeout=15.0, had_attached_image=True):
                 raise ProviderError("Không bấm được nút Tạo ảnh trên Google Flow.")
-            _wait_composer_cleared(driver, timeout=2.5)
+            _wait_composer_cleared(driver, timeout=1.0)
 
-            err_kind, err_msg = check_flow_page_errors(driver, known_failed_cards=self._known_failed_cards)
+            err_kind, err_msg = self._check_driver_errors(driver)
             if err_kind in ("quota", "credits_dialog"):
                 raise VeoQuotaExceededError(err_msg)
             if err_kind == "session":
@@ -2662,7 +3176,7 @@ class VeoFlowProvider(IProvider):
                 if not ok_rec:
                     raise VeoSessionExpiredError("Không khôi phục được Google Flow sau khi F5.")
                 self._applied_settings_key = None
-                self._known_failed_cards, _ = count_flow_failed_cards(driver)
+                self._snapshot_error_baselines(driver)
                 continue
 
             start_wait = time.monotonic()
@@ -2674,7 +3188,7 @@ class VeoFlowProvider(IProvider):
                 if cancelled and cancelled():
                     raise ProviderError("Tác vụ đã bị dừng bởi người dùng.")
 
-                err_kind, err_msg = check_flow_page_errors(driver, known_failed_cards=self._known_failed_cards)
+                err_kind, err_msg = self._check_driver_errors(driver)
                 if err_kind in ("quota", "credits_dialog"):
                     raise VeoQuotaExceededError(err_msg)
                 if err_kind == "session":
@@ -2702,7 +3216,7 @@ class VeoFlowProvider(IProvider):
                     if not ok_rec:
                         raise VeoSessionExpiredError("Không khôi phục được Google Flow sau khi F5.")
                     self._applied_settings_key = None
-                    self._known_failed_cards, _ = count_flow_failed_cards(driver)
+                    self._snapshot_error_baselines(driver)
                     retry_after_recovery = True
                     break
 
@@ -2841,20 +3355,21 @@ class VeoFlowProvider(IProvider):
                         f"Không thể đính kèm ảnh thumbnail '{Path(image_path).name}' lên Google Flow."
                     )
 
-            # Snapshot ALL existing <main> items AFTER upload and IMMEDIATELY BEFORE submit
-            # so uploaded reference images are NEVER mistaken for generated video output.
+            # Snapshot ALL existing <main> items & failed cards AFTER upload and IMMEDIATELY BEFORE submit
+            # so uploaded reference images or old blocked cards are NEVER mistaken for new output/errors.
             for base_v in snapshot_flow_videos(driver):
                 self._known_video_keys.update(_video_item_identifiers(base_v))
+            self._snapshot_error_baselines(driver)
 
             self._emit_progress(progress, 26, f"Đang gửi prompt lên Google Flow ({self._effective_model})...")
             if not _fill_flow_prosemirror_prompt(driver, prompt):
                 raise ProviderError("Không thể điền prompt vào ô nhập Google Flow.")
             time.sleep(0.35)
-            if not _submit_flow_prompt_button(driver, timeout=15.0):
+            if not _submit_flow_prompt_button(driver, timeout=15.0, had_attached_image=has_ref_image):
                 raise ProviderError("Không bấm được nút Tạo/Gửi prompt trên Google Flow.")
-            composer_cleared = bool(_wait_composer_cleared(driver, timeout=2.5))
+            composer_cleared = bool(_wait_composer_cleared(driver, timeout=1.0))
 
-            err_kind, err_msg = check_flow_page_errors(driver, known_failed_cards=self._known_failed_cards)
+            err_kind, err_msg = self._check_driver_errors(driver)
             if err_kind in ("credits", "credits_dialog"):
                 if (
                     err_kind == "credits"
@@ -2900,7 +3415,7 @@ class VeoFlowProvider(IProvider):
                 )
                 if not ok_rec:
                     raise VeoSessionExpiredError("Không khôi phục được Google Flow sau khi F5.")
-                self._known_failed_cards, _ = count_flow_failed_cards(driver)
+                self._snapshot_error_baselines(driver)
                 continue
 
             # Poll until a new ready video appears
@@ -2912,7 +3427,7 @@ class VeoFlowProvider(IProvider):
                 if cancelled and cancelled():
                     raise ProviderError("Tác vụ đã bị dừng bởi người dùng.")
 
-                err_kind, err_msg = check_flow_page_errors(driver, known_failed_cards=self._known_failed_cards)
+                err_kind, err_msg = self._check_driver_errors(driver)
                 if err_kind in ("credits", "credits_dialog"):
                     if (
                         err_kind == "credits"
@@ -2958,7 +3473,7 @@ class VeoFlowProvider(IProvider):
                     )
                     if not ok_rec:
                         raise VeoSessionExpiredError("Không khôi phục được Google Flow sau khi F5.")
-                    self._known_failed_cards, _ = count_flow_failed_cards(driver)
+                    self._snapshot_error_baselines(driver)
                     retry_after_recovery = True
                     break
 
