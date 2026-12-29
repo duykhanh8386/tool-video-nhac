@@ -39,6 +39,20 @@ def _number(value: Any, cast, default=0):
         return default
 
 
+def _parse_fps(video: dict[str, Any]) -> float:
+    for raw in (video.get("avg_frame_rate"), video.get("r_frame_rate")):
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        try:
+            value = float(Fraction(text))
+        except (TypeError, ValueError, ZeroDivisionError):
+            continue
+        if value > 0:
+            return value
+    return 0.0
+
+
 def probe_media(path: str, ffprobe: str = "ffprobe") -> MediaInfo:
     target = Path(path)
     if not target.is_file():
@@ -58,14 +72,21 @@ def probe_media(path: str, ffprobe: str = "ffprobe") -> MediaInfo:
         raise ValueError(result.stderr.strip() or "FFprobe không thể đọc media.")
     payload = json.loads(result.stdout)
     streams = payload.get("streams", [])
-    video = next((item for item in streams if item.get("codec_type") == "video"), {})
+    video = next(
+        (
+            item
+            for item in streams
+            if item.get("codec_type") == "video"
+            and not (item.get("disposition") or {}).get("attached_pic")
+        ),
+        {},
+    )
     audio = next((item for item in streams if item.get("codec_type") == "audio"), {})
     fmt = payload.get("format", {})
     duration = _number(fmt.get("duration"), float)
     if duration <= 0:
         duration = max((_number(item.get("duration"), float) for item in streams), default=0.0)
-    fps_text = video.get("avg_frame_rate") or video.get("r_frame_rate") or "0/1"
-    fps = _number(Fraction(fps_text), float)
+    fps = _parse_fps(video)
     return MediaInfo(
         path=str(target.resolve()), duration=duration,
         has_video=bool(video), has_audio=bool(audio),

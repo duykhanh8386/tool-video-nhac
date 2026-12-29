@@ -25,6 +25,9 @@ class RenderJob:
     label: str
 
 
+_STRIP_METADATA_ARGS: list[str] = ["-map_metadata", "-1", "-map_chapters", "-1"]
+
+
 def _filter_script(value: str) -> str:
     """Keep large per-character animation graphs off the Windows command line."""
     ensure_app_dirs()
@@ -115,8 +118,11 @@ def build_visual_job(project: VisualProject, settings: AppSettings) -> RenderJob
     background_info = probe_media(project.background, settings.ffprobe_path)
     if not background_info.has_video:
         raise ValueError("Background không có video/image stream hợp lệ.")
-    if project.audio and not probe_media(project.audio, settings.ffprobe_path).has_audio:
-        raise ValueError("Reactive audio không có audio stream.")
+    if project.audio:
+        clean_visual_audio = prepare_clean_audio(project.audio, settings.ffmpeg_path)
+        if not probe_media(clean_visual_audio, settings.ffprobe_path).has_audio:
+            raise ValueError("Reactive audio không có audio stream.")
+        project.audio = clean_visual_audio
     if not project.output_folder:
         raise ValueError("Chưa chọn thư mục output.")
     try:
@@ -132,7 +138,7 @@ def build_visual_job(project: VisualProject, settings: AppSettings) -> RenderJob
     ]
     if graph.audio_map:
         command += ["-map", graph.audio_map, "-c:a", "aac", "-b:a", "320k"]
-    command += [*_video_encoding(encoder), "-r", str(project.fps), "-t", "60.000", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", str(output)]
+    command += [*_STRIP_METADATA_ARGS, *_video_encoding(encoder), "-r", str(project.fps), "-t", "60.000", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", str(output)]
     return RenderJob(command, output, 60.0, "Visual 60 giây")
 
 
@@ -184,6 +190,7 @@ def prepare_seamless_video(
             ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
             "-threads", "0", "-i", video_path,
             "-filter_complex", filter_expr, "-map", "[vout]",
+            *_STRIP_METADATA_ARGS,
             "-c:v", "libx264", "-preset", "veryfast",
             "-b:v", f"{target_kbps}k",
             "-maxrate", f"{maxrate_kbps}k",
@@ -196,6 +203,7 @@ def prepare_seamless_video(
         cmd = [
             ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", video_path,
             "-filter_complex", filter_expr, "-map", "[vout]",
+            *_STRIP_METADATA_ARGS,
             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
             str(cache_file),
         ]
@@ -207,6 +215,72 @@ def prepare_seamless_video(
     except Exception:
         pass
     return video_path
+
+
+def prepare_clean_audio(audio_path: str, ffmpeg: str) -> str:
+    """
+    Strip ID3v1/ID3v2/APEv2 tags, AI generator metadata/comments, chapters, and embedded
+    attached_pic cover art into a cached copy under CACHE_DIR without modifying the source file.
+    """
+    src = Path(audio_path)
+    if not src.is_file():
+        return audio_path
+    try:
+        st = src.stat()
+    except OSError:
+        return audio_path
+    if st.st_size < 1024:
+        return audio_path
+
+    ensure_app_dirs()
+    digest = hashlib.sha256(
+        f"{src.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode("utf-8")
+    ).hexdigest()[:16]
+    suffix = src.suffix.lower() or ".mp3"
+    cache_file = CACHE_DIR / f"clean_a_{digest}{suffix}"
+    if cache_file.is_file() and cache_file.stat().st_size > 0:
+        return str(cache_file)
+
+    extra_tag_flags = ["-write_id3v1", "0", "-id3v2_version", "0"] if suffix == ".mp3" else []
+    cmd_copy = [
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+        "-vn", "-sn", "-dn", "-i", str(src),
+        "-map", "0:a:0", *_STRIP_METADATA_ARGS,
+        "-c:a", "copy", *extra_tag_flags,
+        str(cache_file),
+    ]
+    try:
+        res = subprocess.run(cmd_copy, capture_output=True, timeout=60, check=False, **hidden_process_kwargs())
+        if res.returncode == 0 and cache_file.is_file() and cache_file.stat().st_size > 0:
+            return str(cache_file)
+    except Exception:
+        pass
+    try:
+        cache_file.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    wav_cache = CACHE_DIR / f"clean_a_{digest}.wav"
+    if wav_cache.is_file() and wav_cache.stat().st_size > 0:
+        return str(wav_cache)
+    cmd_wav = [
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+        "-vn", "-sn", "-dn", "-i", str(src),
+        "-map", "0:a:0", *_STRIP_METADATA_ARGS,
+        "-c:a", "pcm_s16le",
+        str(wav_cache),
+    ]
+    try:
+        res_wav = subprocess.run(cmd_wav, capture_output=True, timeout=120, check=False, **hidden_process_kwargs())
+        if res_wav.returncode == 0 and wav_cache.is_file() and wav_cache.stat().st_size > 0:
+            return str(wav_cache)
+    except Exception:
+        pass
+    try:
+        wav_cache.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return audio_path
 
 
 def prepare_seamless_audio(audio_path: str, duration: float, ffmpeg: str) -> str:
@@ -234,8 +308,8 @@ def prepare_seamless_audio(audio_path: str, duration: float, ffmpeg: str) -> str
         f"[body][trans]concat=n=2:v=0:a=1[aout]"
     )
     cmd = [
-        ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", audio_path,
-        "-filter_complex", filter_expr, "-map", "[aout]",
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-vn", "-i", audio_path,
+        "-filter_complex", filter_expr, "-map", "[aout]", *_STRIP_METADATA_ARGS,
         str(cache_file),
     ]
     try:
@@ -295,10 +369,17 @@ def build_loop_job(project: LoopProject, settings: AppSettings) -> RenderJob:
             video_input = prepared
             is_seamless_prepared = True
 
-    audio_input = project.main_audio
+    clean_main_audio = prepare_clean_audio(project.main_audio, settings.ffmpeg_path)
+    clean_bg_audio = (
+        prepare_clean_audio(project.background_audio, settings.ffmpeg_path)
+        if project.background_audio
+        else ""
+    )
+
+    audio_input = clean_main_audio
     if trim_start == 0.0 and trim_end == 0.0:
         if project.seamless_video and raw_audio_duration and duration > raw_audio_duration and raw_audio_duration >= 4.0:
-            audio_input = prepare_seamless_audio(project.main_audio, raw_audio_duration, settings.ffmpeg_path)
+            audio_input = prepare_seamless_audio(clean_main_audio, raw_audio_duration, settings.ffmpeg_path)
 
     # Check whether Direct Stream Copy (VideoMusicLooper fast path) is possible
     enc_raw = str(project.encoder or "").strip().lower()
@@ -320,11 +401,11 @@ def build_loop_job(project: LoopProject, settings: AppSettings) -> RenderJob:
     ]
     if project.duration_mode == "custom" and duration > effective_audio_duration and (trim_start == 0.0 and trim_end == 0.0):
         command += ["-stream_loop", "-1"]
-    command += ["-i", audio_input]
-    if project.background_audio:
+    command += ["-vn", "-i", audio_input]
+    if clean_bg_audio:
         if project.loop_background:
             command += ["-stream_loop", "-1"]
-        command += ["-i", project.background_audio]
+        command += ["-vn", "-i", clean_bg_audio]
 
     # Volume filter strings
     if hasattr(project, "main_volume_db") and project.main_volume_db != 0.0:
@@ -378,7 +459,7 @@ def build_loop_job(project: LoopProject, settings: AppSettings) -> RenderJob:
 
     if use_stream_copy:
         # Fast Direct Stream Copy path (same as VideoMusicLooper)
-        command += ["-filter_complex", ";".join(audio_filters), "-map", "0:v:0", "-map", audio_map]
+        command += ["-filter_complex", ";".join(audio_filters), "-map", "0:v:0", "-map", audio_map, *_STRIP_METADATA_ARGS]
         command += ["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-t", f"{duration:.6f}", "-progress", "pipe:1", "-nostats", str(output)]
         return RenderJob(command, output, duration, "Loop Video + Music (Stream Copy)")
 
@@ -395,7 +476,7 @@ def build_loop_job(project: LoopProject, settings: AppSettings) -> RenderJob:
         video_filters.append(f"fade=t=out:st={fade_st:.3f}:d=1.5")
 
     filter_complex = f"[0:v]{','.join(video_filters)}[vout];" + ";".join(audio_filters)
-    command += ["-filter_complex", filter_complex, "-map", "[vout]", "-map", audio_map]
+    command += ["-filter_complex", filter_complex, "-map", "[vout]", "-map", audio_map, *_STRIP_METADATA_ARGS]
     enc_args = _loop_video_encoding(encoder, source_video_bps) if source_video_bps else _video_encoding(encoder)
     command += [*enc_args, "-c:a", "aac", "-b:a", "192k", "-t", f"{duration:.6f}", "-pix_fmt", "yuv420p", "-progress", "pipe:1", "-nostats", str(output)]
     return RenderJob(command, output, duration, "Loop Video + Music")
@@ -411,6 +492,7 @@ def build_audio_job(inputs: list[str], volumes: list[float], output_folder: str,
         if not probe_media(path, settings.ffprobe_path).has_audio:
             raise ValueError(f"File không có audio stream: {path}")
     duration = main_audio_duration(inputs[0], settings.ffprobe_path)
+    clean_inputs = [prepare_clean_audio(path, settings.ffmpeg_path) for path in inputs]
     if not output_folder:
         raise ValueError("Chưa chọn thư mục output.")
     suffix = Path(output_name).suffix.lower() or ".mp3"
@@ -418,15 +500,16 @@ def build_audio_job(inputs: list[str], volumes: list[float], output_folder: str,
         suffix = ".mp3"
     base_name = Path(output_name).stem if output_name else "audio_mix"
     output = unique_output(output_folder, base_name + suffix, "audio_mix")
-    command = [settings.ffmpeg_path, "-hide_banner", "-y", "-i", inputs[0]]
-    for path in inputs[1:]:
-        command += ["-stream_loop", "-1", "-i", path]
-    chains = [f"[{index}:a]volume={max(0, volumes[index]):.4f},atrim=duration={duration:.6f}[a{index}]" for index in range(len(inputs))]
-    labels = "".join(f"[a{index}]" for index in range(len(inputs)))
-    mix = f"{labels}amix=inputs={len(inputs)}:duration=first:dropout_transition=2"
+    command = [settings.ffmpeg_path, "-hide_banner", "-y", "-vn", "-i", clean_inputs[0]]
+    for path in clean_inputs[1:]:
+        command += ["-stream_loop", "-1", "-vn", "-i", path]
+    chains = [f"[{index}:a]volume={max(0, volumes[index]):.4f},atrim=duration={duration:.6f}[a{index}]" for index in range(len(clean_inputs))]
+    labels = "".join(f"[a{index}]" for index in range(len(clean_inputs)))
+    mix = f"{labels}amix=inputs={len(clean_inputs)}:duration=first:dropout_transition=2"
     if normalize:
         mix += ",loudnorm=I=-14:LRA=11:TP=-1.5"
     chains.append(mix + "[aout]")
     codecs = {".wav": ["-c:a", "pcm_s24le"], ".flac": ["-c:a", "flac"], ".mp3": ["-c:a", "libmp3lame", "-b:a", "320k"], ".aac": ["-c:a", "aac", "-b:a", "320k"], ".m4a": ["-c:a", "aac", "-b:a", "320k"]}
-    command += ["-filter_complex", ";".join(chains), "-map", "[aout]", *codecs[suffix], "-t", f"{duration:.6f}", "-progress", "pipe:1", "-nostats", str(output)]
+    extra_tag_flags = ["-write_id3v1", "0", "-id3v2_version", "0"] if suffix == ".mp3" else []
+    command += ["-filter_complex", ";".join(chains), "-map", "[aout]", *_STRIP_METADATA_ARGS, *codecs[suffix], *extra_tag_flags, "-t", f"{duration:.6f}", "-progress", "pipe:1", "-nostats", str(output)]
     return RenderJob(command, output, duration, "Audio Mixer")
